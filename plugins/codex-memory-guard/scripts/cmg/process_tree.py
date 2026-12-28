@@ -6,7 +6,6 @@ import json
 import os
 import platform
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -403,71 +402,6 @@ def sample_cpu_seconds(pids: Iterable[int]) -> Dict[int, float]:
             if len(parts) == 2 and parts[0].isdigit():
                 out[int(parts[0])] = _parse_ps_cputime(parts[1])
         return out
-
-
-def terminate_pid(pid: int, force: bool = True) -> bool:
-    """Terminate a single PID cleanly and quickly. Returns True if exited/already gone."""
-    pid = int(pid)
-    if pid <= 0 or pid == os.getpid():
-        return False
-    if IS_WINDOWS:
-        # Fast native Win32 termination via ctypes (avoids spawning taskkill/PowerShell per PID)
-        try:
-            import ctypes
-
-            PROCESS_TERMINATE = 0x0001
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            ERROR_INVALID_PARAMETER = 87
-            kernel32 = ctypes.windll.kernel32
-            handle = kernel32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if not handle:
-                err = kernel32.GetLastError()
-                if err == ERROR_INVALID_PARAMETER:
-                    return True  # Process already exited
-            else:
-                try:
-                    if kernel32.TerminateProcess(handle, 1):
-                        kernel32.WaitForSingleObject(handle, 1000)
-                        return True
-                finally:
-                    kernel32.CloseHandle(handle)
-        except Exception:
-            pass
-
-        flags = ["/PID", str(pid)]
-        if force:
-            flags.insert(0, "/F")
-        res = subprocess.run(
-            ["taskkill", *flags],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=10,
-            creationflags=_subprocess_creationflags(),
-        )
-        if res.returncode == 0 or res.returncode == 128:
-            return True
-        combined = (res.stdout + " " + res.stderr).lower()
-        if "not found" in combined or "没有找到" in combined:
-            return True
-        chk = sample_cpu_seconds([pid])
-        return pid not in chk
-    else:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            return False
-        if force:
-            time.sleep(0.15)
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                return True
-            except PermissionError:
-                return False
-        return True
 
 
 def build_children_map(processes: List[ProcessInfo]) -> Dict[int, List[int]]:

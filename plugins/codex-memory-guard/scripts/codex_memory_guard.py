@@ -181,7 +181,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
         keep_latest=args.keep_latest,
         min_age_sec=args.min_age,
         cpu_sample_sec=args.cpu_sample_sec,
-        only_servers=args.servers or None,
+        only_servers=args.servers,
     )
     data = res.to_dict()
     if args.json:
@@ -518,7 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_reap.add_argument("--keep-latest", type=int, default=1, help="Keep newest N waves per MCP server (default: 1)")
     p_reap.add_argument("--min-age", type=float, default=600.0, help="Only reap waves older than N seconds (default: 600)")
     p_reap.add_argument("--cpu-sample-sec", type=float, default=1.5, help="Live CPU guard sample window in seconds (default: 1.5)")
-    p_reap.add_argument("--servers", nargs="*", help="Limit reaping to specific MCP server keys")
+    p_reap.add_argument("--servers", nargs="+", help="Limit reaping to specific MCP server keys")
     p_reap.add_argument("--json", action="store_true", help="Output JSON")
     p_reap.set_defaults(func=cmd_reap)
 

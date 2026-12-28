@@ -133,6 +133,63 @@ def _ordinary_user(handle):
         kernel.CloseHandle(token)
 
 
+def terminate_verified_wave(members, parent, last_cpu):
+    """Pin and validate every process before stopping any member. Never reopen a PID."""
+    if not members or parent is None or parent.creation_ts <= 0:
+        return None
+    owner = _ordinary_user(w.HANDLE(-1))
+    session = w.DWORD()
+    if not owner or not kernel.ProcessIdToSessionId(os.getpid(), c.byref(session)):
+        return None
+    root = members[-1]
+    handles = {}
+    try:
+        for proc in members:
+            if proc.pid <= 0 or proc.pid == os.getpid() or proc.creation_ts <= 0 or proc.pid in handles:
+                return None
+            # QUERY_LIMITED_INFORMATION, SYNCHRONIZE and TERMINATE.
+            handle = w.HANDLE(kernel.OpenProcess(0x1000 | 0x100000 | 1, False, proc.pid))
+            if not handle:
+                return None
+            handles[proc.pid] = handle
+            if _ordinary_user(handle) != owner:
+                return None
+
+        # PID reuse can also make a former child appear under a different parent.
+        try:
+            rows = {r.pid: (r.ppid, r.created, r.session) for r, _ in entries() if r.pid}
+        except (OSError, ValueError):
+            return None
+        if (parent.pid not in rows or root.ppid != parent.pid or rows[parent.pid][2] != session.value
+                or rows[parent.pid][1] / 10_000_000 - 11644473600 != parent.creation_ts):
+            return None
+        children = {}
+        for pid, (ppid, _, _) in rows.items():
+            children.setdefault(ppid, []).append(pid)
+        if set(collect_subtree_postorder(root.pid, children)) != set(handles):
+            return None
+        for proc in members:
+            handle = handles[proc.pid]
+            created, ended, cpu, user = (TICKS() for _ in range(4))
+            if (not kernel.GetProcessTimes(handle, c.byref(created), c.byref(ended), c.byref(cpu), c.byref(user))
+                    or ended.value or kernel.WaitForSingleObject(handle, 0) != 258
+                    or created.value / 10_000_000 - 11644473600 != proc.creation_ts
+                    or rows[proc.pid] != (proc.ppid, created.value, session.value)
+                    or proc.ppid not in rows or rows[proc.ppid][1] > created.value
+                    or (cpu.value + user.value) / 10_000_000 != last_cpu.get(proc.pid)):
+                return None
+
+        stopped = 0
+        for handle in handles.values():
+            if not kernel.TerminateProcess(handle, 1) or kernel.WaitForSingleObject(handle, 1000) != 0:
+                break
+            stopped += 1
+        return stopped
+    finally:
+        for handle in handles.values():
+            kernel.CloseHandle(handle)
+
+
 def trim_working_set(proc, observed):
     """Request a trim through the verified handle. No terminate right is requested."""
     if observed is None or proc.pid == os.getpid() or proc.creation_ts <= 0:
@@ -151,6 +208,21 @@ def trim_working_set(proc, observed):
         return bool(kernel.K32EmptyWorkingSet(handle))
     finally:
         kernel.CloseHandle(handle)
+
+
+def split_command_line(line):
+    """Apply the Windows quoting rules to the child process command line."""
+    split = c.WinDLL("shell32").CommandLineToArgvW
+    split.argtypes = (w.LPCWSTR, c.POINTER(c.c_int))
+    split.restype = c.POINTER(w.LPWSTR)
+    count = c.c_int()
+    argv = split(line, c.byref(count))
+    if not argv:
+        return []
+    try:
+        return argv[:count.value]
+    finally:
+        kernel.LocalFree(c.cast(argv, c.c_void_p))
 
 
 def command_line(handle):

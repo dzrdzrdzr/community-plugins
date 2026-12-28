@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from .analyzer import analyze_codex_tree
+from .analyzer import _configured_key, analyze_codex_tree
 from .process_tree import take_snapshot
 
 MIB = 1024 ** 2
@@ -64,16 +64,8 @@ def _configured(root, spec):
         return False
     cmd = str(spec["command"]).replace("\\", "/").split("/")[-1].lower()
     launcher = os.path.splitext(cmd)[0]
-    line = root.command_line.replace("\\", "/").lower()
-    if launcher in ("npx", "npm"):
-        if root.name.lower() not in ("cmd.exe", "node.exe") or launcher not in line:
-            return False
-    elif launcher not in {"node", "python", "pythonw", "uv", "uvx"} or root.name.lower() != launcher + ".exe":
-        return False
-    return any(
-        len(token) >= 5 and not token.startswith("-") and token in line
-        for token in (str(a).replace("\\", "/").lower() for a in (spec.get("args") or []))
-    )
+    return (launcher in {"node", "python", "pythonw", "uv", "uvx", "npx", "npm"}
+            and _configured_key(root, {"target": spec}) == "target")
 
 
 def _candidates(audit, servers, owner):

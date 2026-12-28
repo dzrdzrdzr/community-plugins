@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.4 — 2026-12-28
+
+- Match one enabled launcher and its full arguments before cleanup. Heuristic groups are visible for diagnostics only. The `--servers` option requires at least one exact server key.
+- Validate the current Windows process tree, creation times, owner and CPU samples. Terminate only through those same verified handles. Keep the entire group when verification is unavailable.
+- Keep explicit npx executable selection and unfamiliar options on the original launcher.
+- Disconnect clients when a shared backend exits. Close the bridge even when its input is idle. A new connection needs a fresh handshake.
+
 ## 2.3.3 — 2026-12-28
 
 - Preserve following configuration keys when an MCP argument array has inline comments.

@@ -245,48 +245,98 @@ def is_protected_process(proc: ProcessInfo) -> Tuple[bool, str]:
     return False, ""
 
 
+def _argv(line: str) -> List[str]:
+    if not line.strip():
+        return []
+    if os.name == "nt":
+        from .windows import split_command_line
+        return split_command_line(line.strip())
+    import shlex
+    try:
+        return shlex.split(line.replace("\\", "/"))
+    except ValueError:
+        return []
+
+
+def _launcher(command: str) -> str:
+    name = command.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.removesuffix(".exe").removesuffix(".cmd")
+
+
+def _configured_key(root: ProcessInfo, servers: Optional[Dict[str, dict]]) -> Optional[str]:
+    """Only the root launch can identify a configured tool. Descendants may run arbitrary commands."""
+    if not servers:
+        return None
+    line = root.command_line.strip()
+    argv = _argv(line)
+    binary = _launcher(root.name)
+    if not argv or _launcher(argv[0]) != binary:
+        return None
+    program = root.executable_path or argv[0]
+    if _launcher(program) != binary:
+        return None
+    args = argv[1:]
+    if binary == "cmd":
+        # A Windows npx.cmd shim may be wrapped in cmd /d /s /c ""...\npx.cmd" ...".
+        wrapper = re.fullmatch(r'(?:"[^"]+"|\S+)(?:\s+/(?:d|s|e:on|v:off))*\s+/c\s+(.+)', line, re.I)
+        if not wrapper or re.search(r'[&|<>^%!\r\n]', line):
+            return None
+        inner = wrapper[1].strip()
+        if inner.startswith('""') and inner.endswith('"'):
+            inner = inner[1:-1]
+        command = _argv(inner)
+        if not command or _launcher(command[0]) not in {"npx", "npm"}:
+            return None
+        program, args = command[0], command[1:]
+        binary = _launcher(program)
+    if binary in {"pwsh", "powershell", "bash", "sh", "wsl", "cmd"}:
+        return None
+    if binary in {"node", "python", "pythonw", "python3", "uv", "uvx", "npx", "npm", "bun", "deno"}:
+        if not args:
+            return None
+        payload = args
+        if binary == "npx":
+            while payload and payload[0] in {"-y", "--yes", "-q", "--quiet", "--no-install"}:
+                payload = payload[1:]
+        elif binary in {"uv", "uvx"} and args[0] in {"--python", "-p"}:
+            payload = args[2:]
+        elif binary in {"python", "python3", "pythonw"}:
+            while payload and payload[0] in {"-I", "-B", "-u"}:
+                payload = payload[1:]
+            if payload and payload[0] == "-m":
+                payload = payload[1:]
+        if not payload or not payload[0] or payload[0].startswith("-"):
+            return None
+
+    matches = []
+    for name, spec in servers.items():
+        if not isinstance(spec, dict) or spec.get("enabled") is False:
+            continue
+        cmd = str(spec.get("command") or "").replace("\\", "/")
+        if _launcher(cmd) != binary:
+            continue
+        path = program.replace("\\", "/")
+        if "/" in cmd and "/" in path and os.path.normcase(cmd) != os.path.normcase(path):
+            continue
+        expected = spec.get("args", [])
+        if isinstance(expected, list) and [a.replace("\\", "/") for a in args] == [
+                str(a).replace("\\", "/") for a in expected]:
+            matches.append(name)
+    return matches[0] if len(matches) == 1 else None
+
+
 def derive_mcp_key(
     root_proc: ProcessInfo,
     subtree_procs: List[ProcessInfo],
     configured_servers: Optional[Dict[str, dict]] = None,
 ) -> Optional[str]:
-    """Identify the canonical MCP server key for a child subtree under codex app-server."""
+    """Return a diagnostic label. Only an exact configured launch authorizes cleanup."""
+    return _configured_key(root_proc, configured_servers) or _diagnostic_key(root_proc, subtree_procs)
+
+
+def _diagnostic_key(root_proc: ProcessInfo, subtree_procs: List[ProcessInfo]) -> Optional[str]:
     combined_cmds = "\n".join(p.command_line for p in subtree_procs if p.command_line)
     lcombined = combined_cmds.lower()
-
-    # 1. Exact match against user's configured [mcp_servers.<name>] entries
-    if configured_servers:
-        # A shell tool may run a child mentioning a completely different server.
-        # Prefer an unambiguous dedicated executable before inspecting its children.
-        generic = {"npx", "npm", "node", "python", "pythonw", "python3", "uv", "uvx",
-                   "cmd", "pwsh", "powershell", "bash", "sh", "bun", "deno"}
-        if os.path.splitext(root_proc.name.lower())[0] not in generic:
-            matches = [name for name, cfg in configured_servers.items()
-                       if os.path.basename(str(cfg.get("command", "")).replace("\\", "/")).lower()
-                       == root_proc.name.lower()]
-            if len(matches) == 1:
-                return matches[0]
-        for srv_name, cfg in configured_servers.items():
-            args = cfg.get("args") or []
-            cmd = str(cfg.get("command") or "")
-            # Match distinctive arguments first (e.g., package name or script path)
-            distinctive_tokens = []
-            for a in args:
-                sa = str(a).strip().strip('"').strip("'")
-                if not sa or sa in ("-y", "--yes", "mcp", "serve", "start"):
-                    continue
-                if len(sa) >= 5:
-                    distinctive_tokens.append(sa.lower().replace("\\", "/"))
-            norm_combined = lcombined.replace("\\", "/")
-            if distinctive_tokens and any(tok in norm_combined for tok in distinctive_tokens):
-                return srv_name
-            # Fall back to a distinctive executable name.
-            base_cmd = os.path.basename(cmd.replace("\\", "/")).lower()
-            if base_cmd and base_cmd not in ("npx", "npx.cmd", "node", "node.exe", "python", "python.exe", "uvx", "cmd.exe"):
-                if base_cmd in norm_combined or root_proc.name.lower() == base_cmd:
-                    return srv_name
-
-    # 2. Well-known / heuristic MCP identifiers
     m_pkg = re.search(r"(@[a-z0-9_.-]+/[a-z0-9_.-]+(?:mcp[a-z0-9_.-]*)?)", combined_cmds, re.IGNORECASE)
     if m_pkg:
         return m_pkg.group(1).lower()
@@ -383,7 +433,11 @@ def analyze_codex_tree(
                     prot_reason = reason
                     break
 
-            mcp_key = derive_mcp_key(child, sub_procs, configured_servers=configured_servers)
+            mcp_key = _configured_key(child, configured_servers)
+            if not mcp_key:
+                prot = True
+                prot_reason = prot_reason or "unverified_launcher"
+                mcp_key = _diagnostic_key(child, sub_procs)
             if not mcp_key:
                 continue
 

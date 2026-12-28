@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .analyzer import CodexAuditReport, McpWave
-from .process_tree import sample_cpu_seconds, terminate_pid
+from .process_tree import IS_WINDOWS, sample_cpu_seconds
 
 
 @dataclass
@@ -97,23 +97,24 @@ def plan_and_reap(
     only_servers: Optional[List[str]] = None,
     now_ts: Optional[float] = None,
     cpu_sampler: Callable[[List[int]], Dict[int, float]] = sample_cpu_seconds,
-    terminator: Callable[[int, bool], bool] = terminate_pid,
+    terminator: Optional[Callable[[int, bool], bool]] = None,
 ) -> ReapResult:
     """Evaluate all MCP waves under Codex and safely reap stale duplicates."""
     now = now_ts if now_ts is not None else time.time()
     keep_latest = max(1, int(keep_latest))
     my_pid = os.getpid()
-    filter_set = {s.lower() for s in only_servers} if only_servers else None
+    filter_set = set(only_servers) if only_servers is not None else None
 
     grouped = report.waves_by_key()
     candidates: List[McpWave] = []
     decisions: List[ReapDecision] = []
 
     for mcp_key, waves in sorted(grouped.items()):
-        if filter_set is not None and mcp_key.lower() not in filter_set:
+        if filter_set is not None and mcp_key not in filter_set:
             continue
         # waves are already sorted newest-first by creation_ts
-        for idx, wave in enumerate(waves):
+        kept = 0
+        for wave in waves:
             age = max(0.0, now - wave.creation_ts) if wave.creation_ts > 0 else 0.0
             if wave.is_protected or my_pid in wave.pids:
                 decisions.append(
@@ -129,14 +130,15 @@ def plan_and_reap(
                         commit_mb=wave.commit_mb,
                     )
                 )
-            elif idx < keep_latest:
+            elif kept < keep_latest:
+                kept += 1
                 decisions.append(
                     ReapDecision(
                         mcp_key=mcp_key,
                         root_pid=wave.root_pid,
                         pids=wave.pids,
                         action="keep_latest",
-                        reason=f"newest wave (#{idx + 1} of keep_latest={keep_latest})",
+                        reason=f"newest wave (#{kept} of keep_latest={keep_latest})",
                         age_seconds=age,
                         private_ws_mb=wave.private_ws_mb,
                         working_set_mb=wave.working_set_mb,
@@ -160,6 +162,7 @@ def plan_and_reap(
             else:
                 candidates.append(wave)
 
+    snapshot = {p.pid: p for p in report.tree_processes}
     skipped_probes = {}
     if apply and cpu_sample_sec <= 0:
         raise ValueError("Applying cleanup requires a positive CPU sampling interval.")
@@ -211,21 +214,32 @@ def plan_and_reap(
             )
             continue
 
-        stopped = 0
-        failed = 0
-        # w.pids is already in post-order (children first, root last)
-        for pid in w.pids:
-            if terminator(pid, True):
-                stopped += 1
-            else:
-                failed += 1
+        # w.pids is already in post-order (children first, root last).
+        if terminator is not None:
+            # Injected simulator for tests. The CLI always uses verified OS handles.
+            stopped = sum(bool(terminator(pid, True)) for pid in w.pids)
+        else:
+            stopped = None
+            if IS_WINDOWS and all(pid in snapshot for pid in w.pids):
+                from .windows import terminate_verified_wave
+                stopped = terminate_verified_wave([snapshot[pid] for pid in w.pids],
+                                                   snapshot.get(w.parent_pid), s2)
+            if stopped is None:
+                decisions.append(ReapDecision(
+                    mcp_key=w.mcp_key, root_pid=w.root_pid, pids=w.pids, action="skip_unverified",
+                    reason="Could not verify every current process and parent against the snapshot",
+                    age_seconds=age, private_ws_mb=w.private_ws_mb, working_set_mb=w.working_set_mb,
+                    commit_mb=w.commit_mb,
+                ))
+                continue
+        failed = len(w.pids) - stopped
         decisions.append(
             ReapDecision(
                 mcp_key=w.mcp_key,
                 root_pid=w.root_pid,
                 pids=w.pids,
                 action="reaped" if failed == 0 else "partial_fail",
-                reason=f"reaped stale duplicate wave (age {int(age)}s)",
+                reason=f"stopped {stopped} of {len(w.pids)} processes in duplicate group (age {int(age)}s)",
                 age_seconds=age,
                 private_ws_mb=w.private_ws_mb,
                 working_set_mb=w.working_set_mb,

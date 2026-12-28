@@ -30,6 +30,30 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(parse_toml(output), expected)
         self.assertIn("enabled = false\r\nstartup_timeout_sec = 90\r\n# preserved", output)
 
+    def test_explicit_npx_executable_keeps_both_original_launchers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nm = Path(tmp) / "node_modules"
+            pkg = nm / "demo-mcp"
+            pkg.mkdir(parents=True)
+            (pkg / "package.json").write_text('{"name":"demo-mcp","version":"1.0.0","bin":"cli.js"}')
+            (pkg / "cli.js").write_text("void 0;")
+            cfg = Path(tmp) / "config.toml"
+            for flags in (["--package", "demo-mcp"], ["-p", "demo-mcp"], ["--package=demo-mcp"],
+                          ["-p=demo-mcp"], ["--prefix", "elsewhere"], ["--call"]):
+                args = [*flags, "demo-mcp", "--stdio"]
+                with self.subTest(flags=flags):
+                    cfg.write_text('[mcp_servers.demo]\ncommand = "npx"\nargs = ' + json.dumps(args) + "\n")
+                    before = cfg.read_bytes()
+                    with patch("cmg.doctor.install_npm_package_globally") as install:
+                        result = run_doctor(cfg, fix_npx=True, install_global=True, search_roots=[nm], node_exe="node")
+                        install.assert_not_called()
+                    self.assertEqual(result.applied_fixes, [])
+                    self.assertEqual(before, cfg.read_bytes())
+                    backend = mux.SharedMcpBackend("demo", load_config(cfg)["mcp_servers"]["demo"])
+                    with patch("cmg.doctor._candidate_node_modules_roots", return_value=[nm]), \
+                            patch("cmg.mux.shutil.which", side_effect=lambda x: x):
+                        self.assertEqual(backend._build_launch_command()[0], ["npx", *args])
+
     def test_pinned_entrypoint_requires_matching_name_version_and_binary(self):
         with tempfile.TemporaryDirectory() as tmp:
             modules = [Path(tmp) / k for k in ("first", "second", "third")]
@@ -114,6 +138,79 @@ class MuxLifecycleTests(unittest.TestCase):
         self.assertFalse(b._init_in_flight)
         b.handle_client_message(self.two, {"id": 8, "method": "initialize"})
         self.assertEqual(2, b._write_backend.call_count)
+
+    def test_closed_backend_cannot_forward_old_requests_to_a_new_process(self):
+        backend = self.backend
+        old = backend._proc = Mock()
+        backend._cached_init_result = {"capabilities": {}}
+        backend._handle_backend_exit(old)
+        self.one.close.assert_called_once()
+        self.two.close.assert_called_once()
+        self.assertEqual(backend.status_dict()["attached_clients"], 0)
+        backend.attach_client(Mock(client_id=3))
+        backend._proc = Mock()
+        for message in [{"id": 9, "method": "tools/call"}, {"method": "notifications/initialized"},
+                        {"id": 1, "method": "initialize"}, {"method": "notifications/example"}]:
+            backend.handle_client_message(self.one, message)
+        backend._write_backend.assert_not_called()
+
+    def _bridge_disconnect(self, shutdown):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            script = ROOT / "scripts" / "codex_memory_guard.py"
+            code = ("import sys,json\nfor line in sys.stdin:\n"
+                    " m=json.loads(line)\n"
+                    " if m['method']=='test/exit': break\n"
+                    " print(json.dumps({'id':m['id'],'result':{'capabilities':{}}}),flush=True)\n")
+            mux.save_registry({"demo": {"command": sys.executable, "args": ["-I", "-c", code]}}, state)
+            daemon = mux.McpMuxDaemon(state)
+            daemon.start()
+            worker = threading.Thread(target=daemon.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with subprocess.Popen([sys.executable, "-B", "-I", str(script), "mux", "--state-dir",
+                                       str(state), "attach", "demo"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                    try:
+                        client.stdin.write(b'{"jsonrpc":"2.0","method":"initialize","id":1}\n')
+                        client.stdin.flush()
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            backend = daemon._backends.get("demo")
+                            if backend and backend.status_dict()["initialized_cached"]:
+                                break
+                            if client.poll() is not None:
+                                self.fail("Bridge exited before initialization")
+                            time.sleep(.02)
+                        else:
+                            self.fail("No initialize response")
+                        if shutdown:
+                            daemon.stop()
+                        else:
+                            client.stdin.write(b'{"jsonrpc":"2.0","method":"test/exit"}\n')
+                            client.stdin.flush()
+                        # No stdin EOF or subsequent client request is needed.
+                        self.assertEqual(client.wait(timeout=5), 0)
+                        self.assertFalse(client.stdin.closed)
+                        self.assertEqual(json.loads(client.stdout.readline())["id"], 1)
+                        self.assertEqual(client.stdout.read(), b"")
+                        self.assertEqual(client.stderr.read(), b"")
+                    finally:
+                        if client.poll() is None:
+                            client.kill()
+                            client.wait(timeout=5)
+            finally:
+                daemon.stop()
+                worker.join(timeout=4)
+
+    def test_bridge_observes_daemon_shutdown_with_idle_stdin(self):
+        self._bridge_disconnect(shutdown=True)
+
+    def test_bridge_observes_backend_exit_with_idle_stdin(self):
+        self._bridge_disconnect(shutdown=False)
 
     def test_stale_pid_never_triggers_forced_shutdown(self):
         with tempfile.TemporaryDirectory() as temp, \

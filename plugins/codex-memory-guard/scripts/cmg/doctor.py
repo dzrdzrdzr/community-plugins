@@ -57,28 +57,16 @@ class DoctorReport:
 
 def parse_npx_package_and_extra_args(args: List[str]) -> Tuple[str, List[str]]:
     """Extract the target npm package name and trailing CLI args from an npx args list."""
-    pkg = ""
-    extra: List[str] = []
-    i = 0
-    while i < len(args):
-        tok = str(args[i])
-        if not pkg:
-            if tok in ("-y", "--yes", "-q", "--quiet", "--no-install"):
-                i += 1
-                continue
-            if tok in ("-p", "--package") and i + 1 < len(args):
-                pkg = str(args[i + 1])
-                i += 2
-                continue
-            if tok.startswith("-"):
-                i += 1
-                continue
-            pkg = tok
-            i += 1
-        else:
-            extra.append(tok)
-            i += 1
-    return pkg, extra
+    for i, arg in enumerate(args):
+        tok = str(arg)
+        if tok in ("-y", "--yes", "-q", "--quiet", "--no-install"):
+            continue
+        # -p / --package selects packages separately from the executable.
+        # Preserve that distinction, and any other unfamiliar npx option.
+        if not tok or tok.startswith("-"):
+            return "", []
+        return tok, [str(a) for a in args[i + 1:]]
+    return "", []
 
 
 def strip_npm_version(pkg_spec: str) -> str:
@@ -284,7 +272,8 @@ def run_doctor(
                 if fix_npx:
                     pending_edits.append((name, norm_node, [entry_str, *extra]))
             else:
-                rec = "The configured npm package has no resolved local entry point."
+                rec = ("The configured npm package has no resolved local entry point." if pkg_spec
+                       else "Keep the original npx launcher to preserve executable selection and options.")
 
             report.mcp_items.append(
                 McpOptimizationItem(

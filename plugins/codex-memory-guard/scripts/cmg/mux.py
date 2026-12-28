@@ -147,12 +147,13 @@ class _ClientSession:
                 return False
 
     def close(self) -> None:
+        self.closed = True
+        # Unblock any sendall already waiting on an idle client before taking its lock.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         with self.lock:
-            self.closed = True
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
             try:
                 self.sock.close()
             except OSError:
@@ -210,8 +211,10 @@ class SharedMcpBackend:
 
     def ensure_started(self) -> None:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return
+            if self._proc is not None:
+                if self._proc.poll() is None:
+                    return
+                self.shutdown(expected=self._proc)
             argv, env, cwd = self._build_launch_command()
             self._cached_init_result = None
             self._init_in_flight = False
@@ -232,6 +235,7 @@ class SharedMcpBackend:
             self._last_activity_ts = self._started_ts
             self._reader_thread = threading.Thread(
                 target=self._stdout_loop,
+                args=(self._proc,),
                 name=f"mux-read-{self.server_name}",
                 daemon=True,
             )
@@ -268,6 +272,12 @@ class SharedMcpBackend:
                 return False
 
     def handle_client_message(self, client: _ClientSession, msg: dict) -> None:
+        with self._lock:
+            if self._clients.get(client.client_id) is not client:
+                return
+            self._route_client_message(client, msg)
+
+    def _route_client_message(self, client: _ClientSession, msg: dict) -> None:
         self._last_activity_ts = time.time()
         method = msg.get("method")
         has_id = "id" in msg and msg["id"] is not None
@@ -275,50 +285,43 @@ class SharedMcpBackend:
         # 1. Multiplex `initialize` safely: forward once, cache result for subsequent clients
         if method == "initialize" and has_id:
             orig_id = msg["id"]
-            with self._lock:
-                self.ensure_started()
-                if self._cached_init_result is not None:
-                    reply = {"jsonrpc": "2.0", "id": orig_id, "result": self._cached_init_result}
-                    client.send_json(reply)
-                    return
-                if self._init_in_flight:
-                    self._waiting_init_clients.append((client.client_id, orig_id))
-                    return
-                self._init_in_flight = True
-                mux_id = next(self._id_counter)
-                self._pending[mux_id] = (client.client_id, orig_id, True)
-                fwd = dict(msg)
-                fwd["id"] = mux_id
-                ok = self._write_backend(fwd)
-                if not ok:
-                    self._pending.pop(mux_id, None)
-                    self._init_in_flight = False
+            if self._cached_init_result is not None:
+                reply = {"jsonrpc": "2.0", "id": orig_id, "result": self._cached_init_result}
+                client.send_json(reply)
+                return
+            if self._init_in_flight:
+                self._waiting_init_clients.append((client.client_id, orig_id))
+                return
+            self._init_in_flight = True
+            mux_id = next(self._id_counter)
+            self._pending[mux_id] = (client.client_id, orig_id, True)
+            fwd = dict(msg)
+            fwd["id"] = mux_id
+            ok = self._write_backend(fwd)
             if not ok:
+                self._pending.pop(mux_id, None)
+                self._init_in_flight = False
                 self._fail_request(client, orig_id, "Backend MCP process is unavailable")
             return
 
         # 2. Absorb duplicate `notifications/initialized`
         if method == "notifications/initialized" and not has_id:
-            with self._lock:
-                if self._initialized_notified:
-                    return
-                self._initialized_notified = True
-                self._write_backend(msg)
+            if self._initialized_notified:
+                return
+            self._initialized_notified = True
+            self._write_backend(msg)
             return
 
         # 3. Standard JSON-RPC request with ID remapping
         if has_id and method:
             orig_id = msg["id"]
-            with self._lock:
-                self.ensure_started()
-                mux_id = next(self._id_counter)
-                self._pending[mux_id] = (client.client_id, orig_id, False)
-                fwd = dict(msg)
-                fwd["id"] = mux_id
-                ok = self._write_backend(fwd)
+            mux_id = next(self._id_counter)
+            self._pending[mux_id] = (client.client_id, orig_id, False)
+            fwd = dict(msg)
+            fwd["id"] = mux_id
+            ok = self._write_backend(fwd)
             if not ok:
-                with self._lock:
-                    self._pending.pop(mux_id, None)
+                self._pending.pop(mux_id, None)
                 self._fail_request(client, orig_id, "Failed to write to backend MCP process")
             return
 
@@ -329,17 +332,14 @@ class SharedMcpBackend:
             if has_id or not isinstance(params, dict) or type(params.get("requestId")) not in (int, str):
                 return
             rid = params["requestId"]
-            with self._lock:
-                matches = [mid for mid, (cid, oid, init) in self._pending.items()
-                           if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
-                if len(matches) == 1:
-                    self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
+            matches = [mid for mid, (cid, oid, init) in self._pending.items()
+                       if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
+            if len(matches) == 1:
+                self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
             return
 
         # 4. Notifications or client-side responses to backend requests
-        with self._lock:
-            self.ensure_started()
-            self._write_backend(msg)
+        self._write_backend(msg)
 
     def _fail_request(self, client: _ClientSession, orig_id: Any, message: str) -> None:
         client.send_json(
@@ -350,8 +350,7 @@ class SharedMcpBackend:
             }
         )
 
-    def _stdout_loop(self) -> None:
-        proc = self._proc
+    def _stdout_loop(self, proc: subprocess.Popen) -> None:
         if proc is None or proc.stdout is None:
             return
         try:
@@ -379,11 +378,11 @@ class SharedMcpBackend:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                self._dispatch_backend_message(msg)
+                self._dispatch_backend_message(msg, source=proc)
         finally:
             self._handle_backend_exit(proc)
 
-    def _dispatch_backend_message(self, msg: dict) -> None:
+    def _dispatch_backend_message(self, msg: dict, *, source=None) -> None:
         self._last_activity_ts = time.time()
         has_id = "id" in msg and msg["id"] is not None
         is_response = has_id and ("result" in msg or "error" in msg)
@@ -394,6 +393,8 @@ class SharedMcpBackend:
             except (TypeError, ValueError):
                 mux_id = -1
             with self._lock:
+                if source is not None and source is not self._proc:
+                    return
                 route = self._pending.pop(mux_id, None)
                 if route is None:
                     return
@@ -425,32 +426,16 @@ class SharedMcpBackend:
 
         # Notification or server-initiated message -> broadcast to all attached clients
         with self._lock:
+            if source is not None and source is not self._proc:
+                return
             targets = list(self._clients.values())
         for c in targets:
             c.send_json(msg)
 
     def _handle_backend_exit(self, exited_proc: subprocess.Popen) -> None:
-        with self._lock:
-            if self._proc is not exited_proc:
-                return
-            self._proc = None
-            self._cached_init_result = None
-            self._init_in_flight = False
-            self._initialized_notified = False
-            pending_items = list(self._pending.values())
-            self._pending.clear()
-            waiters = list(self._waiting_init_clients)
-            self._waiting_init_clients.clear()
-            clients_snapshot = dict(self._clients)
-
-        for cid, orig_id, _ in pending_items:
-            c = clients_snapshot.get(cid)
-            if c:
-                self._fail_request(c, orig_id, f"Backend MCP '{self.server_name}' exited unexpectedly")
-        for cid, orig_id in waiters:
-            c = clients_snapshot.get(cid)
-            if c:
-                self._fail_request(c, orig_id, f"Backend MCP '{self.server_name}' exited during initialize")
+        # The MCP session belongs to one child. A replacement must receive a
+        # fresh client attachment and initialize handshake before any tool call.
+        self.shutdown(expected=exited_proc)
 
     def maybe_reap_idle(self, now: Optional[float] = None) -> bool:
         t = now if now is not None else time.time()
@@ -464,13 +449,21 @@ class SharedMcpBackend:
             self.shutdown()
             return True
 
-    def shutdown(self) -> None:
+    def shutdown(self, *, expected=None) -> None:
         with self._lock:
+            if expected is not None and self._proc is not expected:
+                return
             proc = self._proc
             self._proc = None
             self._cached_init_result = None
             self._init_in_flight = False
             self._initialized_notified = False
+            clients = list(self._clients.values())
+            self._clients.clear()
+            self._pending.clear()
+            self._waiting_init_clients.clear()
+        for client in clients:
+            client.close()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -534,6 +527,8 @@ class McpMuxDaemon:
 
     def _get_or_create_backend(self, server_name: str) -> Optional[SharedMcpBackend]:
         with self._lock:
+            if self._stop_event.is_set():
+                return None
             if server_name in self._backends:
                 return self._backends[server_name]
             reg = load_registry(self.state_dir)
@@ -692,6 +687,9 @@ class McpMuxDaemon:
                 session = _ClientSession(client_id, conn)
                 try:
                     backend.attach_client(session)
+                    if self._stop_event.is_set():
+                        backend.shutdown()
+                        return
                 except Exception as exc:
                     session.send_json({"ok": False, "error": f"Failed to start backend ({type(exc).__name__})"})
                     session.close()
@@ -799,75 +797,61 @@ def attach_stdio_bridge(
 ) -> int:
     """Connect stdin/stdout to the shared singleton MCP backend via localhost daemon."""
     info = ensure_daemon_running(script_path, state_dir=state_dir, idle_timeout_sec=idle_timeout_sec)
-    sock = socket.create_connection((info["host"], int(info["port"])), timeout=5.0)
-    sock.settimeout(None)
-    sock.sendall(
-        (json.dumps({"type": "attach", "token": info["token"], "server": server_name}) + "\n").encode("utf-8")
-    )
-    rfile = sock.makefile("rb")
-    ack_raw = rfile.readline()
-    if not ack_raw:
-        return 1
-    ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
-    if not ack.get("ok"):
-        sys.stderr.write(f"[cmg-mux] attach failed: {ack.get('error')}\n")
-        return 1
+    with socket.create_connection((info["host"], int(info["port"])), timeout=5.0) as sock, \
+            sock.makefile("rb") as reader:
+        hello = {"type": "attach", "token": info["token"], "server": server_name}
+        sock.sendall((json.dumps(hello) + "\n").encode("utf-8"))
+        sock.settimeout(None)
+        ack_raw = reader.readline()
+        if not ack_raw:
+            return 1
+        ack = json.loads(ack_raw.decode("utf-8", errors="replace"))
+        if not ack.get("ok"):
+            sys.stderr.write(f"[cmg-mux] attach failed: {ack.get('error')}\n")
+            return 1
 
-    stop_ev = threading.Event()
-
-    def sock_to_stdout() -> None:
-        stdout_buf = sys.stdout.buffer
+        # Socket EOF must close the bridge even if the client keeps its stdin open.
+        # The blocked reader owns a separate buffer, never Python's stdin lock.
+        thread = threading.Thread(target=_stdin_to_socket, args=(sock,), daemon=True)
+        thread.start()
         try:
-            while not stop_ev.is_set():
-                line = rfile.readline()
-                if not line:
-                    break
-                stdout_buf.write(line)
-                stdout_buf.flush()
+            for line in reader:
+                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.flush()
         except OSError:
             pass
         finally:
-            stop_ev.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+    return 0
 
-    t = threading.Thread(target=sock_to_stdout, daemon=True)
-    t.start()
 
-    stdin_buf = sys.stdin.buffer
+def _stdin_to_socket(sock: socket.socket) -> None:
     try:
-        while not stop_ev.is_set():
-            line = stdin_buf.readline()
-            if not line:
-                break
-            stripped = line.strip()
-            if not stripped:
-                continue
-            # Handle LSP-style Content-Length if a client ever sends it
-            if stripped.lower().startswith(b"content-length:"):
-                try:
-                    length = int(stripped.split(b":", 1)[1].strip())
-                    while True:
-                        hdr = stdin_buf.readline()
-                        if not hdr or hdr.strip() == b"":
-                            break
-                    body = stdin_buf.read(length)
-                    sock.sendall(body.strip() + b"\n")
-                except Exception:
-                    break
-            else:
-                sock.sendall(stripped + b"\n")
-    except OSError:
+        with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as source:
+            for line in source:
+                body = line.strip()
+                if not body:
+                    continue
+                if body.lower().startswith(b"content-length:"):
+                    length = int(body.split(b":", 1)[1].strip())
+                    if length < 0:
+                        break
+                    while source.readline().strip():
+                        pass
+                    body = source.read(length)
+                    if len(body) != length:
+                        break
+                sock.sendall(body.strip() + b"\n")
+    except (OSError, ValueError, OverflowError):
         pass
     finally:
-        stop_ev.set()
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        try:
-            sock.close()
-        except OSError:
-            pass
-    return 0
 
 
 def mux_enable_servers(
