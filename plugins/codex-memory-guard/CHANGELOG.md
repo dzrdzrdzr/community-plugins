@@ -1,0 +1,50 @@
+# Changelog
+
+## 2.3.2 — 2026-12-28
+
+- Declare the Python scripts directory in the plugin manifest. Catalogs that mirror only referenced paths now include the runtime as well as its skill. Native installation commands are unchanged.
+
+## 2.3.1 — 2026-12-28
+
+- Isolate the marketplace bundle under `plugins/codex-memory-guard/` so native installs do not copy the checkout, Git metadata or development tests. Keep the root Python command and ZIP workflow compatible.
+
+## 2.3.0 — 2026-12-28
+
+- Install the full plugin from the DZRWorks GitHub marketplace with two native Codex commands.
+- Bind desktop monitoring to the enabled marketplace identity. A stable opt-in launcher follows version updates in that marketplace and stops resolving removed or disabled installations.
+- Keep personal installs separate. Native install and removal paths no longer create or erase a second personal copy.
+- Add private vulnerability reporting guidance and explicit local execution metadata.
+
+## 2.2.0 — 2026-12-28
+
+### Auto Clean for Windows
+
+- Opt in with `watch auto-clean enable`. The desktop watcher can now trim the working sets of idle duplicate MCP runtimes under RAM pressure. It keeps the two newest identical launches per backend. It never closes a tool.
+- Verify ownership, process creation time, CPU, I/O and child processes before a trim. Skip uncertain candidates and bound work per check. Measure private working set and commit separately.
+- Keep the latest cleanup and alert visible in `watch status`. Alerts distinguish an acknowledged Windows display from a submitted request.
+- Fix double counting and missed tools when one Codex backend launches another.
+- Stage upgrades before replacing installed files. Preserve the previous personal plugin and refuse to overwrite a checkout or an unrecognized installation directory.
+
+This is the first public release since 2.0.0. It includes the desktop integration tested locally in 2.1.0.
+
+## 2.1.0 — 2026-12-28
+
+- Added per-user event activation for Codex Desktop on Windows. The watcher refuses elevation, operates in preview mode and exits with the desktop main process. The built-in Administrator account uses an Explorer handoff.
+- Added a single-instance lock, cooperative stop, native Windows sampling and shell notifications. The monitor no longer starts PowerShell on Windows 10 and 11.
+- Corrected local marketplace source resolution and prioritized dedicated MCP executables over unrelated child arguments.
+
+## 2.0.0 — 2026-12-01
+
+First public release. Version 1.0.0 was a local predecessor.
+
+### Changes from 1.0.0
+
+- `audit --share` produces aggregate JSON for public reports. Detailed audit JSON omits raw process command lines.
+- Launcher and multiplexer reports omit original commands, arguments and environment values. New multiplexer mappings read environment settings from the local Codex configuration.
+- The watcher previews by default. Starting it with `--apply` explicitly enables cleanup. An older, idle process may still be serving a chat.
+- Cleanup skips groups with incomplete CPU readings. Multiplexer state and configuration backups use private temporary files. Windows inherits access controls from the containing directory.
+- The source distribution includes an English skill, usage guide, unit tests and an MIT license.
+
+### Upgrading a local installation
+
+Stop an existing 1.0.0 watcher or multiplexer before switching versions. If you use the multiplexer, restore the original launchers with the old version first. Install from the extracted 2.0.0 directory, review the new preview, then enable the mappings you need. Keep any old backups and registry files private.

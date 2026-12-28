@@ -1,0 +1,131 @@
+"""Desktop activation, real process exit, stale PID and duplicate launch regression tests."""
+
+import contextlib
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / "plugins" / "codex-memory-guard"
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import codex_memory_guard as cli
+from cmg import watch
+
+
+class DesktopTests(unittest.TestCase):
+    def test_automatic_commands_cannot_apply(self):
+        for args in [["desktop"], ["autostart", "enable"]]:
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cli.build_parser().parse_args(["watch", *args, "--apply"])
+
+    def test_stale_pid_cannot_stop_a_reused_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            watch._pid_file(state).write_text(str(os.getpid()))
+            self.assertFalse(watch.watch_status(state)["running"])
+            self.assertFalse(watch.stop_watch_background(state)["stopped"])
+            self.assertFalse((state / "watch.stop").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_event_is_specific_and_uses_no_admin_or_apply(self):
+        from cmg.activation import APP_ID, CHANNEL, task_xml
+        script = Path("C:/Demo Space/a&b/codex_memory_guard.py")
+        task = ET.fromstring(task_xml("S-1-5-21-100", "pythonw.exe", script))
+        subscription = ET.fromstring(task.findtext(".//{*}Subscription"))
+        self.assertEqual(subscription.find(".//Select").get("Path"), CHANNEL)
+        self.assertIn("EventID=201", subscription.find(".//Select").text)
+        self.assertIn(APP_ID, subscription.find(".//Select").text)
+        self.assertEqual(task.findtext(".//{*}RunLevel"), "LeastPrivilege")
+        self.assertEqual(task.findtext(".//{*}LogonType"), "InteractiveToken")
+        self.assertEqual(task.findtext(".//{*}ExecutionTimeLimit"), "PT0S")
+        self.assertEqual(task.findtext(".//{*}Arguments"), f'-I -B "{script}" watch desktop')
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_builtin_administrator_delegates_to_desktop_shell(self):
+        from cmg.activation import _matches, task_xml
+        args = ("S-1-5-21-1-2-3-500", "pythonw.exe", "guard.py")
+        task = ET.fromstring(task_xml(*args))
+        direct = ET.fromstring(task_xml(*args, direct=True))
+        self.assertFalse(_matches(direct, task))
+        self.assertEqual(Path(task.findtext(".//{*}Command")).name.lower(), "explorer.exe")
+        self.assertTrue(task.findtext(".//{*}Arguments").strip('"').endswith("desktop-preview.lnk"))
+        self.assertNotIn("guard.py", task.findtext(".//{*}Arguments"))
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_scheduler_omitted_defaults_and_explicit_overrides(self):
+        from cmg.activation import _matches, task_xml
+        xml = task_xml("S-1-5-21-100", "pythonw.exe", "guard.py")
+        task = ET.fromstring(xml)
+        compact = xml.replace("<RunLevel>LeastPrivilege</RunLevel>", "").replace("<Enabled>true</Enabled>", "")
+        self.assertTrue(_matches(ET.fromstring(compact), task))
+        for old, new in [("LeastPrivilege", "HighestAvailable"), ("true", "false"),
+                         ("EventID=201", "EventID=211"), ("watch desktop", "watch run --apply")]:
+            self.assertFalse(_matches(ET.fromstring(xml.replace(old, new)), task))
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_disabled_plugin_stays_off(self):
+        with patch.object(watch, "load_config", return_value={"plugins": {}}), \
+                patch("cmg.windows.desktop_handle") as find:
+            self.assertEqual(watch.watch_desktop(notify=False), 0)
+            find.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Win32 process handles")
+    def test_owner_exit_interrupts_real_180_second_wait_and_releases_lock(self):
+        from cmg.windows import open_process
+        with tempfile.TemporaryDirectory() as tmp, \
+                subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
+                                 stdin=subprocess.PIPE) as owner:
+            state = Path(tmp)
+            entered = threading.Event()
+            completed = []
+
+            def monitor():
+                completed.append(watch.watch_desktop(state, notify=False))
+
+            def sample(**kwargs):
+                self.assertFalse(kwargs["auto_reap"])
+                self.assertEqual(kwargs["desktop_pid"], owner.pid)
+                entered.set()
+                return {}
+
+            def find():
+                return owner.pid, open_process(owner.pid, synchronize=True)
+
+            with patch.object(watch, "_enabled", return_value=True), \
+                    patch("cmg.windows.desktop_handle", side_effect=find), \
+                    patch.object(watch, "run_watch_cycle", side_effect=sample) as cycle:
+                thread = threading.Thread(target=monitor, daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.assertTrue(watch.watch_status(state)["running"])
+                    self.assertEqual(watch.watch_desktop(state, notify=False), 0)
+                    self.assertEqual(cycle.call_count, 1)
+                finally:
+                    owner.stdin.close()
+                    owner.wait(timeout=3)
+                    thread.join(timeout=3)
+                self.assertEqual(completed, [0])
+                self.assertFalse(watch.watch_status(state)["running"])
+                self.assertFalse((state / "watch.pid").exists())
+                self.assertIn("Desktop exited", (state / "watch.log").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows native counters")
+    def test_native_snapshot_and_cpu_probe(self):
+        from cmg.windows import snapshot, cpu_seconds
+        system, rows = snapshot()
+        current = next(p for p in rows if p.pid == os.getpid())
+        self.assertGreater(system.available_bytes, 0)
+        self.assertGreater(system.total_bytes, system.available_bytes)
+        self.assertGreater(current.private_ws_bytes, 0)
+        self.assertGreaterEqual(current.working_set_bytes, current.private_ws_bytes)
+        self.assertGreaterEqual(cpu_seconds([os.getpid()])[os.getpid()], current.cpu_seconds)
