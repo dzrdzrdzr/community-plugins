@@ -31,7 +31,7 @@ startup_timeout_sec = 30.0
 command = "npx"
 args = [
   "-y",
-  "@playwright/mcp@latest",
+  "@playwright/mcp@1.2.3",
   "--headless"
 ]
 
@@ -94,14 +94,17 @@ class TestTomlDoctorAndInstaller(unittest.TestCase):
             pw_entry = pw_dir / "cli.js"
             pw_entry.write_text("console.log('pw');\n", encoding="utf-8")
             (pw_dir / "package.json").write_text(
-                json.dumps({"name": "@playwright/mcp", "bin": "cli.js"}),
+                json.dumps({"name": "@playwright/mcp", "version": "1.2.3", "bin": "cli.js"}),
                 encoding="utf-8",
             )
 
             pkg, extra = parse_npx_package_and_extra_args(["-y", "@playwright/mcp@latest", "--headless"])
             self.assertEqual(pkg, "@playwright/mcp@latest")
             self.assertEqual(extra, ["--headless"])
-            self.assertEqual(resolve_npm_bin_entrypoint(pkg, search_roots=[nm]), pw_entry.resolve())
+            # A floating registry tag cannot be proven from this cache entry.
+            self.assertIsNone(resolve_npm_bin_entrypoint(pkg, search_roots=[nm]))
+            self.assertEqual(resolve_npm_bin_entrypoint("@playwright/mcp@1.2.3", search_roots=[nm]),
+                             pw_entry.resolve())
 
             rep = run_doctor(cfg_path, fix_npx=True, search_roots=[nm], node_exe="/example/bin/node")
             self.assertEqual(len(rep.applied_fixes), 2)

@@ -9,7 +9,7 @@ codex plugin marketplace add openai/community-plugins
 codex plugin add codex-memory-guard@community-plugins
 ```
 
-From the repository root, run `npm run test:codex-memory-guard` for the package, privacy, runtime and integration tests. The Windows-only checks need a Windows host. This package retains its upstream MIT license. The [source release](https://github.com/DZRWorks/codex-memory-guard/releases/tag/v2.3.2) includes the standalone distribution and full changelog.
+From the repository root, run `npm run test:codex-memory-guard` for the package, privacy, runtime and integration tests. The Windows-only checks need a Windows host. This package retains its upstream MIT license. The [source release](https://github.com/DZRWorks/codex-memory-guard/releases/tag/v2.3.3) includes the standalone distribution and full changelog.
 
 ## First run
 

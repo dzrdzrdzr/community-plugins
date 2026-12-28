@@ -215,6 +215,8 @@ def upsert_section_keys(
                     while j < end and not _brackets_balanced(acc):
                         acc += "\n" + lines[j]
                         j += 1
+                    if not _brackets_balanced(acc):
+                        raise ValueError("Unterminated array in the selected TOML section.")
                     i = j - 1
                 indent = m.group(1)
                 new_section.append(f"{indent}{key} = {format_toml_value(remaining.pop(key))}")
@@ -270,7 +272,10 @@ def _brackets_balanced(s: str) -> bool:
             if ch in ('"', "'"):
                 in_quote = ch
             elif ch == "#":
-                break
+                # Ignore only the comment, not subsequent lines in this array.
+                i = s.find("\n", i)
+                if i < 0:
+                    break
             elif ch == "[":
                 depth += 1
             elif ch == "]":

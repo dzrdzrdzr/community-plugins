@@ -158,7 +158,11 @@ def resolve_npm_bin_entrypoint(
 ) -> Optional[Path]:
     """Find the concrete JS CLI entrypoint for an npm package without spawning npx."""
     pkg_name = strip_npm_version(pkg_spec)
-    if not pkg_name:
+    if not re.fullmatch(r"(?:@[A-Za-z0-9_-][\w.-]*/)?[A-Za-z0-9_-][\w.-]*", pkg_name):
+        return None
+    suffix = pkg_spec[len(pkg_name):]
+    if suffix and not re.fullmatch(r"@\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", suffix):
+        # Tags and ranges cannot be proven from cached package metadata alone.
         return None
     roots = search_roots if search_roots is not None else _candidate_node_modules_roots()
     pkg_rel = Path(*pkg_name.split("/"))
@@ -171,20 +175,26 @@ def resolve_npm_bin_entrypoint(
             meta = json.loads(pkg_json.read_text(encoding="utf-8"))
         except Exception:
             continue
+        if not isinstance(meta, dict) or meta.get("name") != pkg_name:
+            continue
+        if suffix and meta.get("version") != suffix[1:]:
+            continue
         bin_field = meta.get("bin")
         rel_entry: Optional[str] = None
         if isinstance(bin_field, str):
             rel_entry = bin_field
         elif isinstance(bin_field, dict) and bin_field:
-            # Prefer bin matching short package name, else first entry
+            # Prefer the named bin or one unambiguous executable.
             short = pkg_name.split("/")[-1]
-            rel_entry = bin_field.get(short) or next(iter(bin_field.values()))
-        elif isinstance(meta.get("main"), str):
-            rel_entry = meta["main"]
+            rel_entry = bin_field.get(short)
+            if not rel_entry and all(isinstance(v, str) for v in bin_field.values()):
+                choices = set(bin_field.values())
+                if len(choices) == 1:
+                    rel_entry = choices.pop()
 
-        if rel_entry:
+        if isinstance(rel_entry, str) and rel_entry:
             entry_path = (pkg_dir / rel_entry).resolve()
-            if entry_path.exists():
+            if entry_path.is_relative_to(pkg_dir.resolve()) and entry_path.is_file():
                 return entry_path
     return None
 

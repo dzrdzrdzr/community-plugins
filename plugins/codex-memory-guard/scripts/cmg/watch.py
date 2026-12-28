@@ -13,7 +13,6 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -21,6 +20,7 @@ from typing import Any, Dict, Optional
 from . import DEFAULT_STATE_DIR_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from . import autoclean
 from .desktop_entry import market_name
+from .locks import try_lock
 from .analyzer import analyze_codex_tree
 from .process_tree import IS_WINDOWS, sample_cpu_seconds, take_snapshot
 from .reaper import plan_and_reap
@@ -72,22 +72,8 @@ def _is_pid_running(pid: int) -> bool:
     return pid in sample_cpu_seconds([pid])
 
 
-@contextmanager
 def _watch_lock(directory: Path):
-    """The OS releases the lock even after a crash. The PID is for display only."""
-    with (directory / "watch.lock").open("a+b") as lock:
-        lock.seek(0)
-        try:
-            if IS_WINDOWS:
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (PermissionError, BlockingIOError):
-            yield False
-        else:
-            yield True
+    return try_lock(directory / "watch.lock")
 
 
 def _enabled() -> bool:

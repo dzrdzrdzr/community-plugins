@@ -22,13 +22,15 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import DEFAULT_STATE_DIR_NAME
 from .doctor import parse_npx_package_and_extra_args, resolve_npm_bin_entrypoint
-from .process_tree import IS_WINDOWS, _subprocess_creationflags, sample_cpu_seconds, terminate_pid
+from .locks import try_lock
+from .process_tree import IS_WINDOWS, _subprocess_creationflags
 from .toml_edit import default_codex_dir, default_config_path, load_config, upsert_section_keys, write_config_safely
 
 
@@ -237,16 +239,17 @@ class SharedMcpBackend:
 
     def attach_client(self, client: _ClientSession) -> None:
         with self._lock:
+            self.ensure_started()
             self._clients[client.client_id] = client
             self._last_activity_ts = time.time()
-            self.ensure_started()
 
     def detach_client(self, client_id: int) -> None:
         with self._lock:
             self._clients.pop(client_id, None)
             self._last_activity_ts = time.time()
-            # Drop pending entries owned by this disconnected client
-            stale = [mid for mid, (cid, _, _) in self._pending.items() if cid == client_id]
+            # Initialization belongs to the shared backend, even when the first
+            # client has gone away. The response still serves any waiting clients.
+            stale = [mid for mid, (cid, _, init) in self._pending.items() if cid == client_id and not init]
             for mid in stale:
                 self._pending.pop(mid, None)
             self._waiting_init_clients = [pair for pair in self._waiting_init_clients if pair[0] != client_id]
@@ -287,6 +290,9 @@ class SharedMcpBackend:
                 fwd = dict(msg)
                 fwd["id"] = mux_id
                 ok = self._write_backend(fwd)
+                if not ok:
+                    self._pending.pop(mux_id, None)
+                    self._init_in_flight = False
             if not ok:
                 self._fail_request(client, orig_id, "Backend MCP process is unavailable")
             return
@@ -314,6 +320,20 @@ class SharedMcpBackend:
                 with self._lock:
                     self._pending.pop(mux_id, None)
                 self._fail_request(client, orig_id, "Failed to write to backend MCP process")
+            return
+
+        # Cancellation addresses an outstanding request in this client's
+        # namespace. Never pass an unverified or shared initialize ID through.
+        if method == "notifications/cancelled":
+            params = msg.get("params")
+            if has_id or not isinstance(params, dict) or type(params.get("requestId")) not in (int, str):
+                return
+            rid = params["requestId"]
+            with self._lock:
+                matches = [mid for mid, (cid, oid, init) in self._pending.items()
+                           if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
+                if len(matches) == 1:
+                    self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
             return
 
         # 4. Notifications or client-side responses to backend requests
@@ -510,6 +530,7 @@ class McpMuxDaemon:
         self._stop_event = threading.Event()
         self._server_sock: Optional[socket.socket] = None
         self.bound_port: int = 0
+        self._ownership = ExitStack()
 
     def _get_or_create_backend(self, server_name: str) -> Optional[SharedMcpBackend]:
         with self._lock:
@@ -524,6 +545,25 @@ class McpMuxDaemon:
             return backend
 
     def start(self) -> Tuple[str, int]:
+        with self._lock, ExitStack() as ownership:
+            if self._server_sock is not None:
+                return self.host, self.bound_port
+            folder = default_mux_dir(self.state_dir)
+            if not ownership.enter_context(try_lock(folder / "daemon.lock")):
+                raise RuntimeError("A multiplexer already owns this state directory.")
+            if _is_daemon_alive(load_daemon_info(self.state_dir)):
+                raise RuntimeError("An existing multiplexer is already responding.")
+            try:
+                endpoint = self._listen()
+            except Exception:
+                if self._server_sock:
+                    self._server_sock.close()
+                    self._server_sock = None
+                raise
+            self._ownership = ownership.pop_all()
+            return endpoint
+
+    def _listen(self) -> Tuple[str, int]:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((self.host, self.requested_port))
@@ -549,11 +589,12 @@ class McpMuxDaemon:
     def serve_forever(self) -> None:
         if self._server_sock is None:
             self.start()
-        assert self._server_sock is not None
+        listener = self._server_sock
+        assert listener is not None
         try:
             while not self._stop_event.is_set():
                 try:
-                    conn, _ = self._server_sock.accept()
+                    conn, _ = listener.accept()
                 except socket.timeout:
                     continue
                 except OSError:
@@ -563,16 +604,24 @@ class McpMuxDaemon:
             self.stop()
 
     def stop(self) -> None:
-        self._stop_event.set()
-        if self._server_sock is not None:
-            try:
-                self._server_sock.close()
-            except OSError:
-                pass
-            self._server_sock = None
         with self._lock:
+            if self._server_sock is None:
+                return
+            self._stop_event.set()
+            sock, self._server_sock = self._server_sock, None
             backends = list(self._backends.values())
             self._backends.clear()
+        try:
+            self._shutdown(sock, backends)
+        finally:
+            self._ownership.close()
+
+    def _shutdown(self, sock, backends):
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
         for b in backends:
             b.shutdown()
         # Clean up daemon.json only if it belongs to us
@@ -686,7 +735,18 @@ def ensure_daemon_running(
     state_dir: Optional[Path] = None,
     idle_timeout_sec: float = 600.0,
 ) -> dict:
-    """Start `mux daemon` detached in the background if not already alive."""
+    """Serialize the cold start until the daemon publishes a usable endpoint."""
+    folder = default_mux_dir(state_dir)
+    until = time.monotonic() + 12.0
+    while time.monotonic() < until:
+        with try_lock(folder / "start.lock") as leader:
+            if leader:
+                return _ensure_started(script_path, state_dir, idle_timeout_sec)
+        time.sleep(0.05)
+    raise RuntimeError("Timed out waiting for the multiplexer startup lock.")
+
+
+def _ensure_started(script_path, state_dir, idle_timeout_sec):
     info = load_daemon_info(state_dir)
     if _is_daemon_alive(info):
         assert info is not None
@@ -699,7 +759,7 @@ def ensure_daemon_running(
         if os.path.exists(pyw):
             py_exe = pyw
 
-    cmd = [py_exe, str(script_path), "mux"]
+    cmd = [py_exe, "-I", "-B", str(script_path.resolve()), "mux"]
     if state_dir is not None:
         cmd.extend(["--state-dir", str(state_dir)])
     cmd.extend(["daemon", "--idle-timeout", str(int(idle_timeout_sec))])
@@ -718,14 +778,16 @@ def ensure_daemon_running(
     else:
         kwargs["start_new_session"] = True
 
-    subprocess.Popen(cmd, **kwargs)
-    deadline = time.time() + 8.0
-    while time.time() < deadline:
+    child = subprocess.Popen(cmd, **kwargs)
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
         time.sleep(0.15)
         info = load_daemon_info(state_dir)
         if _is_daemon_alive(info):
             assert info is not None
             return info
+        if child.poll() is not None:
+            raise RuntimeError("The multiplexer exited before reporting readiness.")
     raise RuntimeError("Timed out waiting for codex-memory-guard mux daemon to start")
 
 
@@ -937,17 +999,17 @@ def mux_status(state_dir: Optional[Path] = None) -> dict:
 
 def mux_stop(state_dir: Optional[Path] = None) -> dict:
     info = load_daemon_info(state_dir)
+    if not info:
+        return {"stopped": False, "reason": "daemon not running"}
     resp = _send_control_command("shutdown", state_dir=state_dir)
-    if resp and resp.get("ok"):
-        time.sleep(0.3)
-        return {"stopped": True, "method": "graceful"}
-    if info and info.get("pid"):
-        pid = int(info["pid"])
-        if pid in sample_cpu_seconds([pid]):
-            terminate_pid(pid, force=True)
-        try:
-            daemon_info_path(state_dir).unlink(missing_ok=True)
-        except OSError:
-            pass
-        return {"stopped": True, "method": "terminated", "pid": pid}
-    return {"stopped": False, "reason": "daemon not running"}
+    if not resp or not resp.get("ok"):
+        # A saved PID may have been recycled. Never terminate or erase state
+        # when the authenticated control channel cannot confirm ownership.
+        return {"stopped": False, "reason": "daemon did not acknowledge shutdown"}
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        current = load_daemon_info(state_dir)
+        if not current or current.get("token") != info.get("token"):
+            return {"stopped": True, "method": "graceful"}
+        time.sleep(0.05)
+    return {"stopped": False, "reason": "shutdown pending"}

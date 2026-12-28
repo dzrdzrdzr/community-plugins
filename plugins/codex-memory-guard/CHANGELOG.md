@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.3.3 — 2026-12-28
+
+- Preserve following configuration keys when an MCP argument array has inline comments.
+- Keep npx version pins intact in the doctor and multiplexer. Leave unverified tags, ranges and ambiguous executables on their original launch path.
+- Never force-stop an unverified PID from stale multiplexer state.
+- Serialize concurrent daemon startup, isolate client cancellation IDs, and keep shared initialization alive when its original caller disconnects.
+- Add regression tests for the configuration and multiplexer review findings, including four independent processes racing to connect.
+
 ## 2.3.2 — 2026-12-28
 
 - Declare the Python scripts directory in the plugin manifest. Catalogs that mirror only referenced paths now include the runtime as well as its skill. Native installation commands are unchanged.
