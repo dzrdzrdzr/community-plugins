@@ -171,8 +171,9 @@ class _WriteBuffer:
             # Reserve response capacity so outstanding server requests can
             # complete even after ordinary producers have filled the queue.
             reply = "id" in msg and ("result" in msg or "error" in msg)
-            limit = 136 if reply else 128
-            byte_limit = (9 if reply else 8) * 1024 ** 2
+            control = reply or msg.get("method") in ("notifications/cancelled", "notifications/initialized")
+            limit = 136 if control else 128
+            byte_limit = (9 if control else 8) * 1024 ** 2
             if self.closed or (self._frames and
                                (len(self._frames) >= limit or self._bytes + len(raw) > byte_limit)):
                 return False
@@ -294,7 +295,9 @@ class SharedMcpBackend:
         cwd = settings.get("cwd") or self.spec.get("client_cwd") or None
         env = _base_environment()
         extra_env = settings.get("env") or {}
-        scoped_path = False
+        scoped_path = self.spec.get("client_path") is not None
+        if scoped_path:
+            env["PATH"] = self.spec["client_path"]
         if isinstance(extra_env, dict):
             for k, v in extra_env.items():
                 key = str(k).upper() if IS_WINDOWS else str(k)
@@ -303,7 +306,8 @@ class SharedMcpBackend:
 
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
-        if base in ("npx", "npx.cmd") and not requires_original_npx(settings, cmd, args):
+        if (base in ("npx", "npx.cmd") and env.get("PATH") == os.environ.get("PATH")
+                and not requires_original_npx(settings, cmd, args)):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
             node_bin = shutil.which("node.exe") or shutil.which("node")
@@ -463,6 +467,8 @@ class SharedMcpBackend:
             if self._initialized_notified:
                 return
             self._initialized_notified = self._write_backend(msg)
+            if not self._initialized_notified and self._proc is not None:
+                self.shutdown(expected=self._proc)
             return
 
         # 3. Standard JSON-RPC request with ID remapping
@@ -488,8 +494,10 @@ class SharedMcpBackend:
             matches = [mid for mid, (cid, oid, init) in self._pending.items()
                        if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
             if len(matches) == 1:
-                self._progress.pop(matches[0], None)
-                self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
+                if self._write_backend({**msg, "params": {**params, "requestId": matches[0]}}):
+                    self._progress.pop(matches[0], None)
+                elif self._proc is not None:
+                    self.shutdown(expected=self._proc)
             return
 
         # A response is valid once and only from the client that got the request.
@@ -729,7 +737,7 @@ class McpMuxDaemon:
         self.bound_port: int = 0
         self._ownership = ExitStack()
 
-    def _get_or_create_backend(self, server_name: str, *, client_cwd=None) -> Optional[SharedMcpBackend]:
+    def _get_or_create_backend(self, server_name: str, *, client_cwd=None, client_path=None) -> Optional[SharedMcpBackend]:
         with self._lock:
             if self._stop_event.is_set():
                 return None
@@ -739,6 +747,12 @@ class McpMuxDaemon:
                     return None
                 if not _server_settings(server_name, spec).get("cwd"):
                     spec = {**spec, "client_cwd": client_cwd}
+            if isinstance(spec, dict) and client_path is not None:
+                if not isinstance(client_path, str) or "\0" in client_path:
+                    return None
+                settings = _server_settings(server_name, spec)
+                if not any(str(k).upper() == "PATH" for k in (settings.get("env") or {})):
+                    spec = {**spec, "client_path": client_path}
             existing = self._backends.get(server_name)
             if existing is not None:
                 if existing.spec == spec:
@@ -905,7 +919,8 @@ class McpMuxDaemon:
 
             if ctype == "attach":
                 server_name = str(hello.get("server") or "")
-                backend = self._get_or_create_backend(server_name, client_cwd=hello.get("cwd"))
+                backend = self._get_or_create_backend(server_name, client_cwd=hello.get("cwd"),
+                                                      client_path=hello.get("search_path"))
                 if backend is None:
                     conn.sendall((json.dumps({"ok": False, "error": "Server absent or previous configuration still in use"}) + "\n").encode("utf-8"))
                     conn.close()
@@ -1044,6 +1059,13 @@ def attach_stdio_bridge(
     with socket.create_connection((info["host"], int(info["port"])), timeout=5.0) as sock, \
             sock.makefile("rb") as reader:
         hello = {"type": "attach", "token": info["token"], "server": server_name, "cwd": os.getcwd()}
+        # An earlier bridge can have a private PATH. Resolve this connection
+        # against its own search path, without persisting it in the registry.
+        spec = load_registry(state_dir).get(server_name)
+        if isinstance(spec, dict):
+            settings = _server_settings(server_name, spec)
+            if not any(str(k).upper() == "PATH" for k in (settings.get("env") or {})):
+                hello["search_path"] = os.environ.get("PATH", os.defpath)
         sock.sendall((json.dumps(hello) + "\n").encode("utf-8"))
         sock.settimeout(None)
         ack_raw = reader.readline()
@@ -1136,6 +1158,10 @@ def mux_enable_servers(
         if any("codex_memory_guard" in a for a in args) and "attach" in args:
             skipped.append({"server": name, "reason": "already mux-enabled"})
             continue
+        previous = reg.get(name)
+        if previous and previous.get("config_path") != str(cfg_path.resolve()):
+            skipped.append({"server": name, "reason": "registered for another configuration"})
+            continue
         spec = {
             "command": cmd,
             "args": args,
@@ -1144,6 +1170,7 @@ def mux_enable_servers(
         new_args = [script_str, "mux", "attach", name]
         if state_dir is not None:
             new_args.extend(["--state-dir", str(state_dir.resolve()).replace("\\", "/")])
+        spec["bridge"] = {"command": py_exe, "args": new_args}
         planned.append({"server": name, "original": spec, "new_command": py_exe, "new_args": new_args})
 
     backup_str = ""
@@ -1179,6 +1206,7 @@ def mux_disable_servers(
     cfg_path = config_path or default_config_path()
     reg = load_registry(state_dir)
     targets = server_names if server_names else sorted(reg.keys())
+    configured = load_config(cfg_path).get("mcp_servers", {})
 
     restored: List[dict] = []
     skipped: List[dict] = []
@@ -1187,6 +1215,22 @@ def mux_disable_servers(
         orig = reg.get(name)
         if not orig:
             skipped.append({"server": name, "reason": "not found in mux registry"})
+            continue
+        if orig.get("config_path") and Path(orig["config_path"]).resolve() != cfg_path.resolve():
+            skipped.append({"server": name, "reason": "registered for another configuration"})
+            continue
+        current = configured.get(name, {})
+        args = current.get("args", [])
+        expected = orig.get("bridge")
+        if expected:
+            matches = expected == {"command": current.get("command"), "args": args}
+        else:
+            # Legacy state does not record the full bridge. Never restore over
+            # an unrelated launcher just because it has the same server name.
+            matches = (isinstance(args, list) and len(args) >= 4 and
+                       Path(args[0]).name == "codex_memory_guard.py" and args[1:4] == ["mux", "attach", name])
+        if not matches:
+            skipped.append({"server": name, "reason": "launcher changed since registration"})
             continue
         restored.append({"server": name, "restored_command": orig["command"], "restored_args": orig["args"]})
 

@@ -11,6 +11,7 @@ from typing import Optional
 from . import MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from .toml_edit import (
     default_codex_dir,
+    parse_toml,
     remove_section,
     upsert_section_keys,
     write_config_safely,
@@ -179,6 +180,28 @@ def install_plugin(
     }
 
 
+def check_uninstall_mappings(agents_dir: Path, codex_dir: Path) -> None:
+    """Do not remove a launcher that is still referenced by an MCP server."""
+    cfg = codex_dir / "config.toml"
+    if not cfg.is_file():
+        return
+    servers = parse_toml(cfg.read_bytes().decode("utf-8")).get("mcp_servers", {})
+    roots = ((agents_dir / "plugins" / PLUGIN_NAME).resolve(),
+             (codex_dir / "plugins" / "cache" / MARKETPLACE_NAME / PLUGIN_NAME).resolve())
+    for spec in servers.values():
+        args = spec.get("args") if isinstance(spec, dict) else None
+        if not isinstance(args, list) or "mux" not in args or "attach" not in args:
+            continue
+        for token in args[:args.index("mux")]:
+            path = Path(str(token).replace("\\", "/"))
+            if path.name.lower() != "codex_memory_guard.py":
+                continue
+            if not path.is_absolute() or any(path.resolve().is_relative_to(r) for r in roots):
+                raise RuntimeError("This installation still launches shared servers. Preview 'mux disable', "
+                                   "then restore the mapped servers with 'mux disable --apply' "
+                                   "using the same configuration and state directory before uninstalling.")
+
+
 def uninstall_plugin(
     *,
     agents_plugins_dir: Optional[Path] = None,
@@ -189,6 +212,7 @@ def uninstall_plugin(
     c_dir = codex_dir or default_codex_dir()
     cfg_path = c_dir / "config.toml"
 
+    check_uninstall_mappings(agents_dir, c_dir)
     local = agents_dir / "plugins" / PLUGIN_NAME
     cache = c_dir / "plugins" / "cache" / MARKETPLACE_NAME / PLUGIN_NAME
     _check_folder(local)

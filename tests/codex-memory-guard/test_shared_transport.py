@@ -397,6 +397,60 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 self.assertFalse(result.applied_fixes)
                 self.assertEqual(cfg.read_bytes(), before)
 
+    def test_cancellation_has_capacity_when_the_normal_queue_is_full(self):
+        b = mux.SharedMcpBackend("one", {})
+        b.ensure_started = Mock()
+        who = Mock(client_id=7)
+        b.attach_client(who)
+        b._outbox = mux._WriteBuffer()
+        b.handle_client_message(who, {"id": 13, "method": "tools/call", "params": {"_meta": {"progressToken": "x"}}})
+        for i in range(127):
+            self.assertTrue(b._outbox.offer({"method": "ordinary"}))
+        self.assertFalse(b._outbox.offer({"method": "ordinary"}))
+        b.handle_client_message(who, {"method": "notifications/cancelled", "params": {"requestId": 13}})
+        b._outbox.close(drain=True)
+        first = json.loads(b._outbox.take())
+        for _ in range(127):
+            b._outbox.take()
+        raw = b._outbox.take()
+        self.assertIsNotNone(raw)
+        self.assertEqual(json.loads(raw)["params"]["requestId"], first["id"])
+        self.assertNotIn(first["id"], b._progress)
+
+    def test_rejected_cancellation_fails_a_live_transport(self):
+        b = mux.SharedMcpBackend("one", {})
+        b.ensure_started = Mock()
+        client = Mock(client_id=1)
+        b.attach_client(client)
+        b._proc = Mock()
+        b._write_backend = Mock(side_effect=[True, False])
+        b.handle_client_message(client, {"method": "tools/call", "id": 9})
+        b.handle_client_message(client, {"method": "notifications/cancelled", "params": {"requestId": 9}})
+        client.close.assert_called_once()
+        self.assertFalse(b.status_dict()["running"])
+
+    def test_second_bridge_uses_its_own_search_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            a, b = base / "first", base / "second"
+            a.mkdir()
+            b.mkdir()
+            filename = "entry.exe" if os.name == "nt" else "entry"
+            for directory in (a, b):
+                program = directory / filename
+                program.write_bytes(b"fixture")
+                program.chmod(0o755)
+            mux.save_registry({"a": {"command": filename, "env": {"PATH": str(a)}},
+                               "b": {"command": filename}}, base)
+            daemon = mux.McpMuxDaemon(state_dir=base)
+            with patch.dict(os.environ, {"PATH": str(a)}):
+                first = daemon._get_or_create_backend("a", client_path=str(b))
+                second = daemon._get_or_create_backend("b", client_path=str(b))
+                self.assertEqual(Path(first._build_launch_command()[0][0]), a / filename)
+                self.assertEqual(Path(second._build_launch_command()[0][0]), b / filename)
+                self.assertEqual(second._build_launch_command()[1]["PATH"], str(b))
+                self.assertNotIn(str(b), mux.registry_path(base).read_text(encoding="utf8"))
+
     def test_callback_response_is_not_discarded_by_a_full_normal_queue(self):
         b = mux.SharedMcpBackend("full", {})
         b.ensure_started = Mock()

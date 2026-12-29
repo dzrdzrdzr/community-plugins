@@ -71,6 +71,76 @@ class TestTomlDoctorAndInstaller(unittest.TestCase):
         self.assertNotIn("codex-memory-guard@personal", parse_toml(removed).get("plugins", {}))
         self.assertTrue(parse_toml(removed)["plugins"]["sample-plugin@personal"]["enabled"])
 
+    def test_uninstall_with_a_live_mapping_keeps_all_files_until_disabled(self):
+        from cmg.mux import mux_enable_servers, mux_disable_servers, registry_path
+        for use_cache in (False, True):
+            with self.subTest(cache=use_cache), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                agents, codex, state = root / "agents", root / "codex", root / "custom-state"
+                codex.mkdir()
+                cfg = codex / "config.toml"
+                cfg.write_text('[mcp_servers.demo]\ncommand = "node"\nargs = ["demo.js"]\n')
+                opts = dict(agents_plugins_dir=agents, codex_dir=codex)
+                installed = install_plugin(ROOT, **opts)
+                key = "codex_cache_dir" if use_cache else "agents_plugin_dir"
+                script = Path(installed[key]) / "scripts" / "codex_memory_guard.py"
+                mux_enable_servers(["demo"], script_path=script, config_path=cfg, state_dir=state, apply=True)
+                paths = [script, cfg, registry_path(state), agents / "marketplace.json"]
+                before = [path.read_bytes() for path in paths]
+                with self.assertRaisesRegex(RuntimeError, "mux disable"):
+                    uninstall_plugin(**opts)
+                self.assertEqual([path.read_bytes() for path in paths], before)
+                mux_disable_servers(["demo"], config_path=cfg, state_dir=state, apply=True)
+                self.assertTrue(uninstall_plugin(**opts)["uninstalled"])
+                self.assertFalse(script.exists())
+                self.assertEqual(parse_toml(cfg.read_text())["mcp_servers"]["demo"],
+                                 {"command": "node", "args": ["demo.js"]})
+
+    def test_restore_does_not_overwrite_another_profile_or_later_edits(self):
+        from cmg.mux import mux_enable_servers, mux_disable_servers, registry_path
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg, other = base / "one.toml", base / "two.toml"
+            for file, name in [(cfg, "one"), (other, "two")]:
+                file.write_text(f'[mcp_servers.demo]\ncommand = "node"\nargs = ["{name}.js"]\n')
+            options = dict(state_dir=base, apply=True)
+            script = ROOT / "scripts/codex_memory_guard.py"
+            mux_enable_servers(["demo"], script_path=script, config_path=cfg, **options)
+            registration = registry_path(base).read_bytes()
+            old = other.read_bytes()
+            self.assertFalse(mux_enable_servers(["demo"], script_path=script, config_path=other,
+                                                **options)["planned_or_applied"])
+            self.assertFalse(mux_disable_servers(["demo"], config_path=other, **options)["restored"])
+            self.assertEqual(other.read_bytes(), old)
+            cfg.write_bytes(old)
+            self.assertFalse(mux_disable_servers(["demo"], config_path=cfg, **options)["restored"])
+            self.assertEqual(cfg.read_bytes(), old)
+            self.assertEqual(registry_path(base).read_bytes(), registration)
+
+    def test_uninstall_cli_checks_mappings_before_removal(self):
+        from unittest.mock import Mock, patch
+        import codex_memory_guard as cli
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            codex = home / "codex"
+            codex.mkdir()
+            agents = home / "agents"
+            script = agents / "plugins/codex-memory-guard/scripts/codex_memory_guard.py"
+            cfg = codex / "config.toml"
+            args = [str(script), "mux", "attach", "demo"]
+            cfg.write_text('[mcp_servers.demo]\ncommand = "python"\nargs = ' + json.dumps(args) + "\n")
+            with patch.dict(sys.modules, {"cmg.activation": Mock()}) as modules, \
+                    patch.object(cli, "market_name", return_value=None), \
+                    patch.object(cli, "default_codex_dir", return_value=codex), \
+                    patch.object(cli, "default_agents_plugins_dir", return_value=agents), \
+                    patch.object(cli, "uninstall_plugin") as delete, \
+                    patch.object(cli, "auto_clean_setting") as setting:
+                with self.assertRaisesRegex(SystemExit, "mux disable"):
+                    cli.main(["uninstall"])
+                modules["cmg.activation"].configure.assert_not_called()
+                delete.assert_not_called()
+                setting.assert_not_called()
+
     def test_uninstall_preserves_following_array_tables(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

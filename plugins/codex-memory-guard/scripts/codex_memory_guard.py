@@ -37,7 +37,7 @@ from cmg.desktop_entry import market_name
 from cmg.autoclean import setting as auto_clean_setting
 from cmg.analyzer import analyze_codex_tree
 from cmg.doctor import run_doctor
-from cmg.installer import install_plugin, uninstall_plugin
+from cmg.installer import check_uninstall_mappings, default_agents_plugins_dir, install_plugin, uninstall_plugin
 from cmg.mux import (
     McpMuxDaemon,
     attach_stdio_bridge,
@@ -502,6 +502,10 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     if market is not None and market != MARKETPLACE_NAME:
         raise SystemExit(f"Stop this watcher and disable its launch trigger if enabled, then run "
                          f"codex plugin remove {PLUGIN_NAME}@{market} from outside this plugin directory.")
+    try:
+        check_uninstall_mappings(default_agents_plugins_dir(), default_codex_dir())
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
     if sys.platform == "win32":
         from cmg.activation import configure
         configure("disable")
