@@ -1038,6 +1038,111 @@ class EnvironmentIsolationTests(unittest.TestCase):
                     self.assertEqual(launched.get("path"), None if windows else "data")
                     b.shutdown()
 
+    def test_live_failed_unsubscribe_releases_resource_without_closing_other_client(self):
+        import queue
+        code = (
+            "import pathlib,sys,json,time\n"
+            "started,allow,released=map(pathlib.Path,sys.argv[1:])\n"
+            "active=False;attempts=0\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line);op=m.get('method')\n"
+            " if 'id' not in m:continue\n"
+            " if op=='resources/subscribe':active=True\n"
+            " if op=='resources/unsubscribe':\n"
+            "  attempts+=1\n"
+            "  if attempts==1:\n"
+            "   started.touch()\n"
+            "   while not allow.exists():time.sleep(.01)\n"
+            "   print(json.dumps({'id':m['id'],'error':{'code':-32000,'message':'busy'}}));continue\n"
+            "  active=False;released.touch()\n"
+            " print(json.dumps({'id':m['id'],'result':[active,attempts]}))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            started, allow, released = (Path(td) / name for name in ("started", "allow", "released"))
+            b = mux.SharedMcpBackend("events", server(code, started, allow, released))
+            first, other = Mock(client_id=1), Mock(client_id=2)
+            inbox = queue.Queue()
+            for c in (first, other):
+                c.send_json.side_effect = lambda msg: inbox.put(msg) or True
+            try:
+                b.attach_client(first)
+                b.attach_client(other)
+                pid = b.status_dict()["pid"]
+                params = {"uri": "test://events"}
+                b.handle_client_message(first, {"method": "resources/subscribe", "id": 1, "params": params})
+                self.assertEqual(inbox.get(timeout=12)["result"], [True, 0])
+                b.handle_client_message(first, {"method": "resources/unsubscribe", "id": 2, "params": params})
+                wait_file(started)
+                b.detach_client(1)
+                allow.touch()
+                wait_file(released)
+                b.handle_client_message(other, {"method": "tools/call", "id": 3})
+                self.assertEqual(inbox.get(timeout=12), {"id": 3, "result": [False, 2]})
+                self.assertEqual(b.status_dict()["pid"], pid)
+                self.assertFalse(b._subscriptions or b._subscription_changes or b._cancelled)
+            finally:
+                allow.touch()
+                b.shutdown()
+
+    def test_persistent_unsubscribe_errors_do_not_produce_a_retry_loop(self):
+        b = mux.SharedMcpBackend("events", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        first, other = Mock(client_id=1), Mock(client_id=2)
+        b.attach_client(first)
+        b.attach_client(other)
+        uri = "test://events"
+        b._subscriptions[uri] = {1}
+        b.handle_client_message(first, {"method": "resources/unsubscribe", "id": 2, "params": {"uri": uri}})
+        b.detach_client(1)
+        for _ in range(2):
+            mid = b._write_backend.call_args.args[0]["id"]
+            b._dispatch_backend_message({"id": mid, "error": {"code": -32000, "message": "busy"}})
+        self.assertEqual(b._write_backend.call_count, 2)
+        self.assertEqual(b._subscriptions[uri], set())
+        self.assertFalse(b._subscription_changes)
+        b.detach_client(2)
+        self.assertEqual(b._write_backend.call_count, 3)
+        b._dispatch_backend_message({"id": b._write_backend.call_args.args[0]["id"], "result": {}})
+        self.assertFalse(b._subscriptions or b._subscription_changes)
+        b.shutdown()
+
+    def test_disconnected_unsubscribe_finishes_without_cancelling_the_cleanup(self):
+        for reply in ("success", "failure", "cancel_then_failure"):
+            with self.subTest(reply=reply):
+                b = mux.SharedMcpBackend("leaving", {})
+                b.ensure_started = Mock()
+                b._write_backend = Mock(return_value=True)
+                first, other = Mock(client_id=1), Mock(client_id=2)
+                b.attach_client(first)
+                b.attach_client(other)
+                params = {"uri": "test://events"}
+                b.handle_client_message(first, {"method": "resources/subscribe", "id": 2, "params": params})
+                b._dispatch_backend_message({"id": b._write_backend.call_args.args[0]["id"], "result": {}})
+                b.handle_client_message(first, {"method": "resources/unsubscribe", "id": 3, "params": params})
+                release = b._write_backend.call_args.args[0]["id"]
+                if reply == "cancel_then_failure":
+                    b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 3}})
+                b.detach_client(1)
+                if reply != "cancel_then_failure":
+                    self.assertEqual(b._write_backend.call_count, 2)
+                if reply == "success":
+                    b._dispatch_backend_message({"id": release, "result": {}})
+                    self.assertEqual(b._write_backend.call_count, 2)
+                else:
+                    b._dispatch_backend_message({"id": release, "error": {"code": -32000, "message": "Cancelled"}})
+                    retry = b._write_backend.call_args.args[0]
+                    self.assertEqual(retry["method"], "resources/unsubscribe")
+                    self.assertNotEqual(retry["id"], release)
+                    b._dispatch_backend_message({"id": retry["id"], "result": {}})
+                self.assertFalse(b._subscriptions or b._subscription_changes or b._cancelled)
+                b._dispatch_backend_message({"method": "notifications/resources/updated", "params": params})
+                other.send_json.assert_not_called()
+                b.handle_client_message(other, {"id": 4, "method": "tools/call"})
+                b._dispatch_backend_message({"id": b._write_backend.call_args.args[0]["id"], "result": {"ok": True}})
+                self.assertEqual(other.send_json.call_args.args[0], {"id": 4, "result": {"ok": True}})
+                b.shutdown()
+
     def test_abandoned_or_failed_resource_subscription_has_no_local_recipients(self):
         b = mux.SharedMcpBackend("idle", {})
         b.ensure_started = Mock()

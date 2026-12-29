@@ -396,6 +396,7 @@ class _SubscriptionChange:
     adding: bool
     origin: Optional[Tuple[int, Any]]
     waiters: List[Tuple[int, Any]]
+    cleanup: bool = False
 
     def forget(self, client_id, request_id=None):
         # A shared request can outlive its initiating client. A later waiter
@@ -632,7 +633,8 @@ class SharedMcpBackend:
                 self.shutdown(expected=self._proc)
             return
         origin = (client.client_id, msg["id"]) if client else None
-        self._subscription_changes[mid] = _SubscriptionChange(uri, subscribe, origin, [origin] if origin else [])
+        self._subscription_changes[mid] = _SubscriptionChange(
+            uri, subscribe, origin, [origin] if origin else [], cleanup=client is None)
 
     def _change_subscription(self, client, msg):
         params = msg.get("params")
@@ -668,6 +670,10 @@ class SharedMcpBackend:
             self._progress.pop(mid, None)
         if change.waiters:
             return
+        if not change.adding and request_id is None:
+            # Disconnecting the final owner makes its in-flight unsubscribe
+            # necessary. Let it finish without sending a cancellation.
+            return
         # A server may never acknowledge cancellation. Until it does, keep
         # the original ID for late replies and use the ordinary reset policy.
         notice = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": mid}}
@@ -697,6 +703,14 @@ class SharedMcpBackend:
                     self._release_subscription(uri)
             else:
                 self._subscriptions.pop(uri, None)
+        elif not adding and not requests and not self._subscriptions.get(uri):
+            # The owner may have cancelled and then left before the error.
+            # Retry once. If the internal release also fails, keep the empty
+            # ownership record for the next detach without a tight retry loop.
+            if change.cleanup:
+                self._subscriptions[uri] = set()
+            else:
+                self._release_subscription(uri)
         for cid, original in requests:
             client = self._clients.get(cid)
             if client:

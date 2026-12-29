@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -11,6 +12,7 @@ from typing import Callable, Optional
 from . import DEFAULT_STATE_DIR_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from .desktop_entry import MUX_PREFIX, personal_upgrade
 from .watch import pause_for_uninstall
+from .mux import load_registry
 from .toml_edit import (
     default_codex_dir,
     parse_toml,
@@ -186,10 +188,30 @@ def install_plugin(
 
 def check_uninstall_mappings(agents_dir: Path, codex_dir: Path) -> None:
     """Do not remove a launcher that is still referenced by an MCP server."""
-    cfg = codex_dir / "config.toml"
-    if not cfg.is_file():
-        return
+    # A single registry can serve several profiles. Only live references
+    # should block removal, even when the default profile is absent.
+    configs = {codex_dir / "config.toml"}
+    for entry in load_registry(codex_dir / DEFAULT_STATE_DIR_NAME).values():
+        if "config_path" not in entry:
+            continue
+        path = entry["config_path"]
+        if not isinstance(path, str) or not Path(path).is_absolute() or Path(path).drive.startswith("\\\\"):
+            raise RuntimeError("Cannot verify a registered configuration. Check 'mux status' before uninstalling.")
+        configs.add(Path(path))
+    for cfg in configs:
+        try:
+            mode = cfg.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            raise RuntimeError("Cannot verify a registered configuration before uninstalling.")
+        _check_config_mappings(cfg, agents_dir, codex_dir)
+
+
+def _check_config_mappings(cfg: Path, agents_dir: Path, codex_dir: Path) -> None:
     servers = parse_toml(cfg.read_bytes().decode("utf-8")).get("mcp_servers", {})
+    if not isinstance(servers, dict):
+        raise RuntimeError("Invalid server configuration. Check 'mux status' before uninstalling.")
     roots = ((agents_dir / "plugins" / PLUGIN_NAME).resolve(),
              (codex_dir / "plugins" / "cache" / MARKETPLACE_NAME / PLUGIN_NAME).resolve())
     bridge = codex_dir.resolve() / DEFAULT_STATE_DIR_NAME / f"{MUX_PREFIX}{MARKETPLACE_NAME}.py"
@@ -231,6 +253,7 @@ def uninstall_plugin(
     roots = [local, *cache.iterdir()] if cache.is_dir() else [local]
     backup_path = ""
     with pause_for_uninstall(c_dir / DEFAULT_STATE_DIR_NAME, roots):
+        check_uninstall_mappings(agents_dir, c_dir)
         if deactivate:
             deactivate()
         if (cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else "") != text:

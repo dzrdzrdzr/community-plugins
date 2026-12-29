@@ -62,6 +62,67 @@ class TestAutoClean(unittest.TestCase):
         self.assertNotIn("example-server", json.dumps(result))
         self.assertNotIn("node.exe", json.dumps(result))
 
+    def test_status_tracks_pressure_recheck_and_missing_system_memory(self):
+        self.run_cycle(now=0)
+        enough = SystemMemoryInfo(1000 * MIB, 150 * MIB, 850 * MIB)
+        self.cleaner.snapshot = lambda: (enough, self.rows)
+        result = self.run_cycle()
+        self.assertEqual((result["state"], result["available_percent"]), ("enough_memory", 15.0))
+        self.system.available_bytes = 0
+        result = self.run_cycle(now=360)
+        self.assertEqual((result["state"], result["available_percent"]), ("memory_unavailable", None))
+        self.assertFalse(self.trimmed)
+
+    def test_low_memory_notification_explains_zero_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(watch, "load_config", return_value={"mcp_servers": SERVERS}), \
+                patch.object(watch, "take_snapshot", return_value=(self.system, self.rows)), \
+                patch.object(watch, "_send_windows_balloon", return_value="submitted") as send:
+            self.rows.append(proc(150, 110, "chrome.exe"))
+            result = watch.run_watch_cycle(desktop_pid=100, cleaner=self.cleaner, allowed=lambda: True,
+                                           notify=True, state_dir=Path(tmp))
+            self.assertEqual(result["auto_clean"]["candidates"], 0)
+            self.assertIn("No groups passed initial checks", send.call_args.args[1])
+            self.assertNotIn("chrome", send.call_args.args[1])
+            self.assertFalse(self.trimmed)
+
+    def test_status_explains_skipped_groups_without_disclosing_tool_details(self):
+        self.system.available_bytes = 250 * MIB
+        self.rows.extend([proc(140, 101, "node.exe", "example-server.js", size=1),
+                          proc(150, 101, "node.exe", "example-server.js"),
+                          proc(160, 101, "node.exe", "example-server.js"),
+                          proc(170, 120, "chrome.exe")])
+        self.rows[4].private_ws_bytes = MIB
+        result = self.run_cycle()
+        self.assertEqual(result["older_groups"], 5)
+        self.assertEqual(result["available_percent"], 25)
+        self.assertEqual(result["candidates"], 1)
+        self.assertEqual(result["skipped_groups"], {"protected": 1, "recent": 1, "small": 2})
+        self.assertFalse(self.trimmed)
+        self.assertNotIn("example-server", json.dumps(result))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output, \
+                patch.object(watch, "load_config", return_value={"mcp_servers": SERVERS}), \
+                patch.object(watch, "take_snapshot", return_value=(self.system, self.rows)):
+            watch.run_watch_cycle(desktop_pid=100, cleaner=self.cleaner, allowed=lambda: True, state_dir=Path(tmp))
+            cli.main(["watch", "--state-dir", tmp, "status"])
+            report = output.getvalue()
+            self.assertIn("25.00%", report)
+            self.assertIn("below 15%", report)
+            self.assertIn("5 older groups", report)
+            self.assertIn("2 below 16 MiB", report)
+            self.assertNotIn("example-server", report)
+            self.assertNotIn("chrome.exe", report)
+
+    def test_skip_totals_include_failed_activity_reads_and_unverified_launches(self):
+        self.io = None
+        result = self.run_cycle()
+        self.assertEqual(result["skipped_groups"], {"recent": 1, "unreadable": 1})
+        result = self.run_cycle(owner=999)
+        self.assertEqual(result["skipped_groups"], {"unverified": 2})
+        self.assertEqual(result["candidates"], 0)
+        self.assertEqual(result["older_groups"], 2)
+        self.assertFalse(self.trimmed)
+
     def test_recent_pressure_and_short_observations_are_skipped(self):
         for seconds, age, available in [(119, 600, 100), (180, 599, 100),
                                         (180, 600, 150), (180, 600, 0), (999, 600, 100)]:

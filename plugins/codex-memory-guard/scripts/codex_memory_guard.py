@@ -34,7 +34,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from cmg import MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from cmg.desktop_entry import market_name
-from cmg.autoclean import setting as auto_clean_setting
+from cmg.autoclean import MIN_WORKER_MIB, setting as auto_clean_setting
 from cmg.analyzer import analyze_codex_tree
 from cmg.doctor import run_doctor
 from cmg.installer import check_uninstall_mappings, default_agents_plugins_dir, install_plugin, uninstall_plugin
@@ -447,6 +447,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 if info.get("enabled"):
                     print(f"Last check      : {info.get('state')} | {info.get('candidates', 0)} candidates, "
                           f"{info.get('quiet_groups', 0)} quiet groups")
+                    if "older_groups" in info:
+                        available = info.get("available_percent")
+                        ram = f"{available:.2f}%" if available is not None else "unknown"
+                        print(f"Available RAM   : {ram} | Auto Clean runs below {info['pressure_threshold']}%")
+                        print(f"Tool groups     : {info['older_groups']} older groups, "
+                              f"{info['candidates']} passed initial checks")
+                        reasons = {"unverified": "unsupported or unverified", "recent": "recent copies",
+                                   "protected": "protected or complex", "small": f"below {MIN_WORKER_MIB} MiB",
+                                   "unreadable": "unavailable activity counters"}
+                        skipped = info.get("skipped_groups", {})
+                        counts = [f"{skipped[k]} {label}" for k, label in reasons.items() if skipped.get(k)]
+                        if counts:
+                            print("Skipped groups  : " + ", ".join(counts))
                     if info.get("failed_requests"):
                         print(f"Skipped trims   : {info['failed_requests']} requests could not be verified or applied")
                 clean = lc.get("last_cleanup")

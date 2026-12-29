@@ -229,6 +229,8 @@ def run_watch_cycle(
     elif duplicates and autoclean.under_pressure(sys_info):
         category = "pressure"
         action = "Auto Clean is checking for idle tools." if cleanup["enabled"] else "Check watch status before enabling Auto Clean."
+        if cleanup["enabled"] and cleanup.get("candidates") == 0:
+            action = "No groups passed initial checks. See watch status."
         message = f"{sys_info.available_bytes / 2**30:.1f} GiB RAM available. {duplicates} older MCP groups. {action}"
     elif heavy:
         category, message = "memory", heavy[0]

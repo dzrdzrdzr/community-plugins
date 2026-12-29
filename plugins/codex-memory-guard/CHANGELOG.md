@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.10 — 2026-12-30
+
+- Explain why Auto Clean skipped older tool groups. Status now shows available RAM, the pressure threshold and aggregate counts for the first check each group failed. Selection rules are unchanged.
+- Check other profiles recorded in the default sharing registry before removing a personal installation. Restore any dependent launchers first.
+- Let an in-flight unsubscribe finish when the final listener disconnects. If the abandoned request fails, attempt cleanup once more without interrupting the other clients.
+
 ## 2.3.9 — 2026-12-30
 
 - Reject elevated Windows desktop monitoring even when a custom state directory precedes the desktop command.

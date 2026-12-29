@@ -102,6 +102,47 @@ class TestTomlDoctorAndInstaller(unittest.TestCase):
             self.assertEqual(len(list(link.parent.glob("config.toml.cmg-backup-*"))), 2)
             self.assertFalse(list(target.parent.glob("*.cmg-backup-*")))
 
+    def test_uninstall_checks_alternate_profiles_in_the_default_registry(self):
+        import os
+        from unittest.mock import Mock, patch
+        from cmg.mux import mux_enable_servers, mux_disable_servers, registry_path
+        for key in ("agents_plugin_dir", "codex_cache_dir"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                agents, codex = root / "agents", root / "codex"
+                cfg = root / "another profile.toml"
+                cfg.write_text('[mcp_servers.demo]\ncommand="node"\nargs=["demo.js"]\n')
+                opts = dict(agents_plugins_dir=agents, codex_dir=codex)
+                installed = install_plugin(ROOT, **opts)
+                script = Path(installed[key]) / "scripts" / "codex_memory_guard.py"
+                stop = Mock()
+                with patch.dict(os.environ, {"CODEX_HOME": str(codex)}):
+                    mux_enable_servers(["demo"], script_path=script, config_path=cfg, apply=True)
+                    files = [cfg, registry_path(), agents / "marketplace.json", script, codex / "config.toml"]
+                    before = [p.read_bytes() for p in files]
+                    with self.assertRaisesRegex(RuntimeError, "mux disable"):
+                        uninstall_plugin(deactivate=stop, **opts)
+                    stop.assert_not_called()
+                    self.assertEqual(before, [p.read_bytes() for p in files])
+                    self.assertTrue(mux_disable_servers(["demo"], config_path=cfg, apply=True)["restored"])
+                    self.assertTrue(uninstall_plugin(**opts)["uninstalled"])
+                    self.assertEqual(parse_toml(cfg.read_text())["mcp_servers"]["demo"]["command"], "node")
+
+    def test_stale_mapping_for_a_restored_alternate_profile_does_not_block_uninstall(self):
+        from cmg.mux import save_registry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            codex = root / "codex"
+            opts = dict(agents_plugins_dir=root / "agents", codex_dir=codex)
+            path = Path(install_plugin(ROOT, **opts)["agents_plugin_dir"]) / "scripts/codex_memory_guard.py"
+            conf = root / "restored.toml"
+            conf.write_text('[mcp_servers.demo]\ncommand="node"\nargs=["demo.js"]\n')
+            bridge = {"command": sys.executable, "args": [str(path), "mux", "attach", "demo"]}
+            save_registry({"demo": {"command": "node", "config_path": str(conf), "bridge": bridge}},
+                          codex / "memory-guard")
+            self.assertTrue(uninstall_plugin(**opts)["uninstalled"])
+            self.assertTrue(conf.is_file())
+
     def test_uninstall_with_a_live_mapping_keeps_all_files_until_disabled(self):
         from cmg.mux import mux_enable_servers, mux_disable_servers, registry_path
         for use_cache in (False, True):

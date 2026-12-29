@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .analyzer import _configured_key, analyze_codex_tree
@@ -14,6 +14,8 @@ MIB = 1024 ** 2
 MIN_AGE = 600
 MIN_QUIET = 120
 COOLDOWN = 3600
+MIN_WORKER_MIB = 16
+PRESSURE_PERCENT = 15
 BUDGET = 256 * MIB
 MAX_GROUPS = 3
 KEEP_NEWEST = 2
@@ -39,7 +41,13 @@ def setting(directory: Path, action="status") -> bool:
 
 
 def under_pressure(system):
-    return 0 < system.available_bytes * 100 < system.total_bytes * 15
+    return 0 < system.available_bytes * 100 < system.total_bytes * PRESSURE_PERCENT
+
+
+def available_percent(system):
+    if system.total_bytes > 0 and system.available_bytes > 0:
+        return round(100 * system.available_bytes / system.total_bytes, 2)
+    return None
 
 
 def _owned_backend(parent, processes, desktop_pid):
@@ -68,33 +76,50 @@ def _configured(root, spec):
             and _configured_key(root, {"target": spec}) == "target")
 
 
-def _candidates(audit, servers, owner):
+def _candidates(audit, servers, owner, skipped=None):
     """Group only identical launches under the same backend and Windows desktop."""
     processes = {p.pid: p for p in audit.tree_processes}
     groups = defaultdict(list)
+    # Match the report's definition of an older group. A different backend
+    # or command line can split one tool into several distinct launches.
+    if skipped is not None:
+        newest = {waves[0].root_pid for waves in audit.waves_by_key().values()}
+
+    def skip(wave, reason):
+        if skipped is not None and wave.root_pid not in newest:
+            skipped[reason] += 1
+
     for wave in audit.mcp_waves:
         root = processes[wave.root_pid]
         parent = processes.get(wave.parent_pid)
         if (not _owned_backend(parent, processes, owner) or not _configured(root, servers.get(wave.mcp_key))
                 or not root.executable_path or root.creation_ts < parent.creation_ts):
+            skip(wave, "unverified")
             continue
         key = (parent.pid, parent.creation_ts, wave.mcp_key, root.executable_path, root.command_line)
         groups[key].append(wave)
     for key, waves in groups.items():
         waves.sort(key=lambda g: g.creation_ts, reverse=True)
+        for wave in waves[:KEEP_NEWEST]:
+            skip(wave, "recent")
         for wave in waves[KEEP_NEWEST:]:
             if wave.is_protected or len(wave.pids) > 8 or os.getpid() in wave.pids:
+                skip(wave, "protected")
                 continue
             if wave.creation_ts <= 0 or wave.creation_ts >= waves[KEEP_NEWEST - 1].creation_ts:
+                skip(wave, "unverified")
                 continue
             members = [processes[p] for p in sorted(wave.pids)]
             # Exclude browsers, tools running commands, and any unknown descendants.
             if any(p.name.lower() not in RUNTIMES | WRAPPERS or not p.command_line
                    or not p.executable_path or p.creation_ts < wave.creation_ts for p in members):
+                skip(wave, "protected")
                 continue
-            targets = [p for p in members if p.name.lower() in RUNTIMES and p.private_ws_bytes >= 16 * MIB]
+            targets = [p for p in members if p.name.lower() in RUNTIMES and p.private_ws_bytes >= MIN_WORKER_MIB * MIB]
             if targets:
                 yield (key, wave.root_pid, wave.creation_ts), members, targets
+            else:
+                skip(wave, "small")
 
 
 class AutoClean:
@@ -110,26 +135,32 @@ class AutoClean:
         self.previous_at = None
         self.last_cleanup = None
 
-    def _observe(self, audit, servers, owner):
+    def _observe(self, audit, servers, owner, skipped=None):
         found = {}
-        for key, members, targets in _candidates(audit, servers, owner):
+        for key, members, targets in _candidates(audit, servers, owner, skipped):
             activity = {p.pid: (p.creation_ts, p.cpu_seconds, self.read_io(p)) for p in members}
             if all(row[2] is not None for row in activity.values()):
                 found[key] = (activity, targets)
+            elif skipped is not None:
+                skipped["unreadable"] += 1
         return found
 
     def cycle(self, audit, servers, owner, *, allowed, now=None, wall=None):
         now = time.monotonic() if now is None else now
         wall = time.time() if wall is None else wall
-        observed = self._observe(audit, servers, owner)
+        skipped = Counter()
+        observed = self._observe(audit, servers, owner, skipped)
         previous, last = self.previous, self.previous_at
         self.previous = {key: activity for key, (activity, _) in observed.items()}
         self.previous_at = now
         self.cooldown = {k: v for k, v in self.cooldown.items() if v > now}
+        available = available_percent(audit.system)
         summary = dict(enabled=True, state="observing", candidates=len(observed),
+                       older_groups=len(observed) + sum(skipped.values()), skipped_groups=dict(skipped),
+                       available_percent=available, pressure_threshold=PRESSURE_PERCENT,
                        quiet_groups=0, trimmed_processes=0, failed_requests=0)
         if not under_pressure(audit.system):
-            summary["state"] = "enough_memory"
+            summary["state"] = "enough_memory" if available is not None else "memory_unavailable"
             return summary
         if last is None or not MIN_QUIET <= now - last <= 420:
             return summary
@@ -143,7 +174,8 @@ class AutoClean:
         # Re-read topology, identities and activity immediately before requesting any trim.
         system, rows = self.snapshot()
         if not under_pressure(system):
-            summary["state"] = "enough_memory"
+            summary["available_percent"] = available_percent(system)
+            summary["state"] = "enough_memory" if summary["available_percent"] is not None else "memory_unavailable"
             return summary
         fresh = self._observe(analyze_codex_tree(system, rows, configured_servers=servers), servers, owner)
         used, count, requested = 0, 0, []
