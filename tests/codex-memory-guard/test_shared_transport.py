@@ -423,6 +423,102 @@ class EnvironmentIsolationTests(unittest.TestCase):
         self.assertFalse(b._cancelled)
         first.send_json.assert_not_called()
 
+    def test_implicit_state_directory_cannot_be_redirected_by_tool_home(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            profile = root / "active"
+            other = root / "tool"
+            profile.mkdir()
+            other.mkdir()
+            cfg = profile / "config.toml"
+            recorded = root / "ready"
+            spec = server("import os,pathlib,sys\nassert os.environ['CODEX_HOME']==sys.argv[2]\n"
+                          "pathlib.Path(sys.argv[1]).touch();sys.stdin.read()", recorded, other)
+            cfg.write_text('[mcp_servers.demo]\ncommand=' + json.dumps(spec["command"]) +
+                           '\nargs=' + json.dumps(spec["args"]) +
+                           '\n[mcp_servers.demo.env]\nCODEX_HOME=' + json.dumps(str(other)) + '\n')
+            with patch.dict(os.environ, {"CODEX_HOME": str(profile)}):
+                original = load_config(cfg)
+                mux.mux_enable_servers(["demo"], ROOT / "scripts/codex_memory_guard.py", apply=True)
+                spec = load_config(cfg)["mcp_servers"]["demo"]
+                env = dict(os.environ, CODEX_HOME=str(other), HOME=str(other), USERPROFILE=str(other))
+                with subprocess.Popen([spec["command"], *spec["args"]], env=env, cwd=other,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as bridge:
+                    try:
+                        until = time.monotonic() + 18
+                        while not recorded.exists() and time.monotonic() < until:
+                            self.assertIsNone(bridge.poll(), "the tool's home redirected the saved bridge")
+                            time.sleep(.05)
+                        self.assertTrue(recorded.exists())
+                        status = mux.mux_status()
+                        self.assertTrue(status["ok"] and status["pid"])
+                        entry, = status["backends"]
+                        self.assertTrue(entry["running"])
+                        self.assertEqual((entry["server"], entry["attached_clients"]), ("demo", 1))
+                        self.assertFalse((other / "memory-guard").exists())
+                    finally:
+                        bridge.stdin.close()
+                        mux.mux_stop()
+                        bridge.wait(timeout=10)
+                mux.mux_disable_servers(["demo"], apply=True)
+                self.assertEqual(load_config(cfg), original)
+
+    def test_reconnect_observes_environment_and_absolute_workdir_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            state = base / "state"
+            cfg = base / "config.toml"
+            one, two = base / "one", base / "two"
+            one.mkdir()
+            two.mkdir()
+            code = ("import json,os,sys,pathlib\n"
+                    "for line in sys.stdin:\n"
+                    " req=json.loads(line)\n"
+                    " result=[os.getenv('TOOL_MARKER'),pathlib.Path.cwd().name]\n"
+                    " print(json.dumps({'id':req['id'],'result':result}),flush=True)\n")
+            spec = server(code)
+            cfg.write_text('[mcp_servers.demo]\ncommand=' + json.dumps(spec["command"]) +
+                           '\nargs=' + json.dumps(spec["args"]) + '\ncwd=' + json.dumps(str(one)) +
+                           '\n[mcp_servers.demo.env]\nTOOL_MARKER="first-setting"\n')
+            mux.mux_enable_servers(["demo"], ROOT / "scripts/codex_memory_guard.py", cfg, state, True)
+            saved = mux.registry_path(state).read_bytes()
+            daemon = mux.McpMuxDaemon(state)
+
+            def check(client_id, expected):
+                backend = daemon._get_or_create_backend("demo")
+                self.assertIsNotNone(backend)
+                done = threading.Event()
+                c = Mock(client_id=client_id)
+                c.send_json.side_effect = lambda _: done.set() or True
+                backend.attach_client(c)
+                backend.handle_client_message(c, {"method": "tools/call", "id": 1})
+                self.assertTrue(done.wait(12))
+                self.assertEqual(c.send_json.call_args.args[0]["result"], expected)
+                return backend
+
+            daemon.start()
+            try:
+                original = check(1, ["first-setting", "one"])
+                old_pid = original.status_dict()["pid"]
+                self.assertIs(daemon._get_or_create_backend("demo"), original)
+                cfg.write_text(cfg.read_text().replace('first-setting', 'second-setting'))
+                self.assertIsNone(daemon._get_or_create_backend("demo"))
+                self.assertEqual(original.status_dict()["pid"], old_pid)
+                original.detach_client(1)
+                current = check(2, ["second-setting", "one"])
+                self.assertFalse(original.status_dict()["running"])
+                current.detach_client(2)
+                cfg.write_text(cfg.read_text().replace(json.dumps(str(one)), json.dumps(str(two))))
+                third = check(3, ["second-setting", "two"])
+                self.assertFalse(current.status_dict()["running"])
+                self.assertNotIn("second-setting", json.dumps(third.status_dict()))
+                self.assertEqual(saved, mux.registry_path(state).read_bytes())
+                self.assertNotIn(b"first-setting", saved)
+                third.detach_client(3)
+            finally:
+                daemon.stop()
+
     def test_relative_workdir_preserves_the_bridge_directory(self):
         from cmg.toml_edit import load_config
         with tempfile.TemporaryDirectory() as tmp:

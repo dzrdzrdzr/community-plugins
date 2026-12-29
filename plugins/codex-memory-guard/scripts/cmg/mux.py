@@ -11,6 +11,7 @@ Eliminates duplicate stdio MCP server processes spawned by Codex across sessions
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
@@ -60,6 +61,14 @@ def _server_settings(name, spec):
     if not isinstance(settings, dict):
         raise RuntimeError("The selected server is missing from the local configuration.")
     return settings
+
+
+def _launch_identity(settings):
+    # Compare the selected launch settings in memory. Neither the key nor
+    # environment values belong in the registry or a status response.
+    fields = {k: settings.get(k) for k in ("cwd", "env", "enabled", "env_vars", "command", "args")}
+    data = json.dumps(fields, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
 
 
 def default_mux_dir(state_dir: Optional[Path] = None) -> Path:
@@ -294,6 +303,9 @@ class SharedMcpBackend:
         cmd = str(self.spec.get("command") or "")
         args = [str(a) for a in (self.spec.get("args") or [])]
         settings = _server_settings(self.server_name, self.spec)
+        identity = self.spec.get("_launch_identity")
+        if identity is not None and identity != _launch_identity(settings):
+            raise RuntimeError("The launch settings changed during attachment. Reconnect to the tool.")
         if settings.get("env_vars"):
             raise RuntimeError("Servers forwarding private environment variables require direct launch.")
         if settings.get("enabled") is False:
@@ -924,16 +936,18 @@ class McpMuxDaemon:
             if self._stop_event.is_set():
                 return None
             spec = load_registry(self.state_dir).get(server_name)
+            settings = _server_settings(server_name, spec) if isinstance(spec, dict) else {}
+            if isinstance(spec, dict) and "config_path" in spec:
+                spec = {**spec, "_launch_identity": _launch_identity(settings)}
             if isinstance(spec, dict) and client_cwd is not None:
                 if not isinstance(client_cwd, str) or not os.path.isabs(client_cwd):
                     return None
-                configured = _server_settings(server_name, spec).get("cwd")
+                configured = settings.get("cwd")
                 if not configured or not os.path.isabs(configured):
                     spec = {**spec, "client_cwd": client_cwd}
             if isinstance(spec, dict) and client_path is not None:
                 if not isinstance(client_path, str) or "\0" in client_path:
                     return None
-                settings = _server_settings(server_name, spec)
                 if not any(str(k).upper() == "PATH" for k in (settings.get("env") or {})):
                     spec = {**spec, "client_path": client_path}
             existing = self._backends.get(server_name)
@@ -1358,6 +1372,7 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply, state
             launcher = home.resolve() / DEFAULT_STATE_DIR_NAME / f"{desktop_entry.MUX_PREFIX}{market}.py"
             break
 
+    bridge_state = default_mux_dir(state_dir).parent.resolve().as_posix()
     planned: List[dict] = []
     skipped: List[dict] = []
 
@@ -1392,9 +1407,7 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply, state
         if stateless:
             spec["stateless"] = True
         # The tool's Python environment must not control the bridge interpreter.
-        new_args = ["-I", "-B", launcher.as_posix(), "mux", "attach", name]
-        if state_dir is not None:
-            new_args.extend(["--state-dir", str(state_dir.resolve()).replace("\\", "/")])
+        new_args = ["-I", "-B", launcher.as_posix(), "mux", "attach", name, "--state-dir", bridge_state]
         spec["bridge"] = {"command": py_exe, "args": new_args}
         planned.append({"server": name, "original": spec, "new_command": py_exe, "new_args": new_args})
 
