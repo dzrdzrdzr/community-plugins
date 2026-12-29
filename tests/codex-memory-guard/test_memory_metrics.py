@@ -104,6 +104,50 @@ class MemoryMetricTests(unittest.TestCase):
         status.clear()
         self.assertEqual(read()["rss_gb"], .01)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows standalone daemon metadata")
+    def test_named_standalone_daemon_is_checked_without_reading_other_python_processes(self):
+        import os
+        import tempfile
+        import time
+        from dataclasses import replace
+        from cmg import mux, windows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            script = ROOT / "scripts/codex_memory_guard.py"
+            mux.save_registry({"demo": {"command": sys.executable,
+                                        "args": ["-I", "-B", "-c", "import sys; sys.stdin.read()"]}}, state)
+            info = mux.ensure_daemon_running(script, state)
+            try:
+                with subprocess.Popen([sys.executable, "-I", "-B", str(script), "mux", "--state-dir",
+                                       str(state), "attach", "demo"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as bridge:
+                    try:
+                        until = time.monotonic() + 15
+                        while time.monotonic() < until:
+                            active = mux.mux_status(state).get("backends") or []
+                            if active and active[0]["running"] and active[0]["attached_clients"] == 1:
+                                break
+                            time.sleep(.05)
+                        worker = active[0]["pid"]
+                        self.assertTrue(worker)
+                        _, snapshot = windows.snapshot()
+                        rows = {p.pid: p for p in snapshot}
+                        # Emulate the Windows snapshot's blank metadata outside
+                        # Codex, keeping the real process, times and OS handles.
+                        daemon = replace(rows[info["pid"]], command_line="", ppid=0)
+                        other = replace(rows[os.getpid()], command_line="", ppid=0)
+                        with patch.object(windows, "open_process", wraps=windows.open_process) as lookup:
+                            self.assertEqual(mux.audit_backend_pids([daemon, rows[worker], other], state), {worker})
+                            self.assertEqual([c.args[0] for c in lookup.call_args_list], [daemon.pid])
+                        stale = replace(daemon, creation_ts=daemon.creation_ts - 5)
+                        self.assertFalse(mux.audit_backend_pids([stale, rows[worker]], state))
+                    finally:
+                        bridge.stdin.close()
+                        bridge.wait(timeout=12)
+            finally:
+                self.assertTrue(mux.mux_stop(state)["stopped"])
+
     def test_windows_metrics_remain_unchanged(self):
         system = process_tree.SystemMemoryInfo(1000, 500, 500)
         row = process_tree.ProcessInfo(12, 1, "codex.exe", "codex app-server", 1,

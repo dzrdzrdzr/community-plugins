@@ -171,10 +171,13 @@ def _project_needs_npx(cwd, args: List[str]) -> bool:
 def requires_original_npx(spec: dict, command: str, args: List[str], cwd=None) -> bool:
     """A server-local environment can select a different runner or npm cache."""
     env = spec.get("env") or {}
+    if isinstance(env, dict) and any(str(key).lower().startswith("npm_config_") for key in env):
+        # npm treats its own configuration names as case-insensitive on all platforms.
+        return True
     return bool(spec.get("cwd") or spec.get("env_vars") or "--no-install" in args or
                 "/" in command.replace("\\", "/") or
                 (isinstance(env, dict) and any((str(k).upper() if IS_WINDOWS else str(k)) in {
-                    "PATH", "PATHEXT", "NODE_PATH", "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
+                    "PATH", "PATHEXT", "NODE_PATH",
                     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"
                 } for k in env)) or _project_needs_npx(cwd, args))
 

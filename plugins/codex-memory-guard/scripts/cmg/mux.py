@@ -184,9 +184,21 @@ def audit_backend_pids(processes, state_dir=None):
         return set()
     index = {p.pid: p for p in processes}
     daemon = index.get(info["pid"])
-    if not daemon or "codex_memory_guard.py" not in daemon.command_line or "daemon" not in daemon.command_line.split():
+    if not daemon:
         return set()
     if type(info.get("port")) is not int or not 0 < info["port"] < 65536:
+        return set()
+    command = daemon.command_line
+    if IS_WINDOWS and not command:
+        # Standalone launchers need not be descendants of a running Codex app.
+        # Do not expand general collection to other Python processes.
+        from .windows import registered_command_line
+        started = info.get("started_ts")
+        if (type(started) not in (int, float) or not 0 < daemon.creation_ts <= started
+                or not daemon.name.lower().startswith("python")):
+            return set()
+        command = registered_command_line(daemon)
+    if "codex_memory_guard.py" not in command or "daemon" not in command.split():
         return set()
     result = _send_control_command("status", state_dir, info=info)
     if (not isinstance(result, dict) or result.get("ok") is not True or result.get("pid") != daemon.pid

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.9 — 2026-12-30
+
+- Include verified workers of a standalone Windows multiplexer in memory audits when the first snapshot lacks its command line. Only the registered daemon is checked, using its owner and creation time.
+- Preserve npm configuration overrides regardless of key casing, including lowercase `npm_config_prefix`. Ordinary POSIX environment names stay case-sensitive.
+- Document the four-chat Windows activity and reuse test from 2.3.8.
+
 ## 2.3.8 — 2026-12-30
 
 - Keep prompts with the initiating subscriber and preserve case-sensitive POSIX environment variables.

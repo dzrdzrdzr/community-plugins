@@ -237,6 +237,25 @@ def command_line(handle):
     return UnicodeString.from_buffer(buf).extract(buf)
 
 
+def registered_command_line(proc):
+    """Read just the registered process, provided its owner and creation time still match."""
+    if proc.pid <= 0 or proc.creation_ts <= 0:
+        return ""
+    handle = open_process(proc.pid)
+    if not handle:
+        return ""
+    try:
+        owner = _ordinary_user(w.HANDLE(-1))
+        created, ended, cpu, user = (TICKS() for _ in range(4))
+        if (not owner or _ordinary_user(handle) != owner
+                or not kernel.GetProcessTimes(handle, c.byref(created), c.byref(ended), c.byref(cpu), c.byref(user))
+                or ended.value or created.value / 10_000_000 - 11644473600 != proc.creation_ts):
+            return ""
+        return command_line(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def snapshot():
     stats = PerformanceInfo()
     stats.cb = c.sizeof(stats)

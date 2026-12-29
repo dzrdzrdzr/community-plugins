@@ -210,6 +210,31 @@ class SharedTransportTests(unittest.TestCase):
 
 
 class LauncherSelectionTests(unittest.TestCase):
+    def test_npm_configuration_case_is_independent_of_os_environment_case(self):
+        from cmg import doctor
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "config.toml"
+            pkg = base / "global/node_modules/demo-mcp"
+            pkg.mkdir(parents=True)
+            (pkg / "entry.js").write_text("console.log('default')")
+            (pkg / "package.json").write_text('{"name":"demo-mcp","version":"1.0.0","bin":"entry.js"}')
+            for key in ("npm_config_prefix", "Npm_Config_Cache", "NPM_CONFIG_USERCONFIG"):
+                with self.subTest(key=key), patch.object(doctor, "IS_WINDOWS", False), \
+                        patch.object(mux, "IS_WINDOWS", False), patch.object(doctor, "_project_needs_npx", return_value=False), \
+                        patch.object(doctor, "_candidate_node_modules_roots", return_value=[pkg.parent]), \
+                        patch.object(mux.shutil, "which", side_effect=lambda name, **kw: name):
+                    cfg.write_text('[mcp_servers.demo]\ncommand="npx"\nargs=["demo-mcp"]\n'
+                                   f'[mcp_servers.demo.env]\n{key}="project-config"\n')
+                    before = cfg.read_bytes()
+                    spec = {"command": "npx", "args": ["demo-mcp"], "env": {key: "project-config"}}
+                    cmd, env, _ = mux.SharedMcpBackend("demo", spec)._build_launch_command()
+                    self.assertEqual(cmd, ["npx", "demo-mcp"])
+                    self.assertEqual(env[key], "project-config")
+                    report = doctor.run_doctor(cfg, fix_npx=True, search_roots=[pkg.parent], node_exe="node")
+                    self.assertFalse(report.applied_fixes)
+                    self.assertEqual(cfg.read_bytes(), before)
+
     def test_effective_server_path_overrides_daemon_path_even_for_relative_entries(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
