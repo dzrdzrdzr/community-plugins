@@ -310,11 +310,11 @@ class SharedMcpBackend:
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
         if (base in ("npx", "npx.cmd") and env.get("PATH") == os.environ.get("PATH")
-                and not requires_original_npx(settings, cmd, args)):
+                and not requires_original_npx(settings, cmd, args, cwd)):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
             node_bin = shutil.which("node.exe") or shutil.which("node")
-            if entry and node_bin and not npx_needs_bins(entry, cwd):
+            if entry and node_bin and not npx_needs_bins(entry):
                 return [node_bin, str(entry), *extra], env, cwd
 
         if os.path.dirname(cmd):

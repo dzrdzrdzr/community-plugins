@@ -8,6 +8,9 @@ from contextlib import ExitStack
 import msvcrt
 import os
 import subprocess
+import time
+
+from .windows import exited, open_process
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
 kernel.CreateJobObjectW.restype = w.HANDLE
@@ -47,6 +50,40 @@ def _checked(result):
 def _pipe(reader, writer):
     rd, wr = os.pipe()
     return reader.enter_context(os.fdopen(rd, "rb")), writer.enter_context(os.fdopen(wr, "wb"))
+
+
+def _job_pids(job):
+    # JOBOBJECT_BASIC_PROCESS_ID_LIST starts with two DWORD counts.
+    for power in range(4, 20):
+        capacity = 1 << power
+        offset = 2 * c.sizeof(w.DWORD)
+        buf = c.create_string_buffer(offset + capacity * c.sizeof(SIZE))
+        if not kernel.QueryInformationJobObject(job, 3, buf, c.sizeof(buf), None):
+            if c.get_last_error() == 234:  # ERROR_MORE_DATA
+                continue
+            raise c.WinError(c.get_last_error())
+        assigned, count = (w.DWORD * 2).from_buffer(buf)
+        if count == assigned:
+            return tuple((SIZE * count).from_buffer(buf, offset))
+    raise RuntimeError("Could not enumerate the backend's Windows job")
+
+
+def _child_handles(job, leader, stack):
+    # Retain waitable handles before closing the job. Its process count
+    # can drop to zero before the last descendant has finished exiting.
+    for pid in _job_pids(job):
+        if pid == leader:
+            continue
+        handle = open_process(pid, synchronize=True)
+        if not handle:
+            if c.get_last_error() == 87:  # Already gone.
+                continue
+            raise c.WinError(c.get_last_error())
+        stack.callback(kernel.CloseHandle, handle)
+        member = w.BOOL()
+        _checked(kernel.IsProcessInJob(handle, job, c.byref(member)))
+        if member.value:
+            yield handle
 
 
 class JobProcess:
@@ -106,14 +143,20 @@ class JobProcess:
     def stop_tree(self):
         if not self._job:
             return
-        # Closing our sole handle also terminates grandchildren if the direct
-        # launcher has already exited. No unrelated PID is ever looked up.
-        _checked(kernel.CloseHandle(self._job))
-        self._job = None
-        try:
-            if kernel.WaitForSingleObject(self._process, 2000) != 0:
-                raise TimeoutError("Backend did not exit its Windows job")
-            self.poll()
-        finally:
-            kernel.CloseHandle(self._process)
-            self._process = None
+        with ExitStack() as stack:
+            stack.callback(kernel.CloseHandle, self._process)
+            try:
+                try:
+                    children = list(_child_handles(self._job, self.pid, stack))
+                finally:
+                    # Only closing this private job requests termination. The
+                    # handles above are for membership checks and waiting only.
+                    _checked(kernel.CloseHandle(self._job))
+                    self._job = None
+                deadline = time.monotonic() + 2.0
+                for process in (self._process, *children):
+                    if not exited(process, max(0.0, deadline - time.monotonic())):
+                        raise TimeoutError("Backend did not exit its Windows job")
+                self.poll()
+            finally:
+                self._process = None

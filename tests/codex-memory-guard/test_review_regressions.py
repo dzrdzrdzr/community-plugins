@@ -70,6 +70,51 @@ class PersistenceTests(unittest.TestCase):
                         self.assertEqual(result.applied_fixes, [])
                         self.assertEqual(cfg.read_bytes(), before)
 
+    def test_project_bin_wins_over_an_identical_global_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            global_root = base / "global" / "node_modules"
+            global_pkg = global_root / "demo-mcp"
+            global_pkg.mkdir(parents=True)
+            project = base / "local"
+            nested = project / "src"
+            nested.mkdir(parents=True)
+            meta = {"name": "demo-mcp", "version": "1.0.0", "bin": {"demo-mcp": "./entry.js"}}
+            for folder, source in ((global_pkg, "other"), (project, "project")):
+                (folder / "package.json").write_text(json.dumps(meta))
+                (folder / "entry.js").write_text(f"console.log('{source}')")
+            self.assertFalse((project / "node_modules").exists())
+            cfg = base / "config.toml"
+            cfg.write_text('[mcp_servers.demo]\ncommand = "npx"\nargs = ["demo-mcp","--stdio"]\n')
+            original = cfg.read_bytes()
+            spec = load_config(cfg)["mcp_servers"]["demo"]
+            with patch.object(Path, "cwd", return_value=nested):
+                report = run_doctor(cfg, fix_npx=True, search_roots=[global_root], node_exe="node")
+            self.assertEqual(report.applied_fixes, [])
+            self.assertEqual(cfg.read_bytes(), original)
+            backend = mux.SharedMcpBackend("demo", dict(spec, client_cwd=str(nested)))
+            with patch("cmg.doctor._candidate_node_modules_roots", return_value=[global_root]), \
+                    patch("cmg.mux.shutil.which", side_effect=lambda name, **kw: name):
+                cmd, _, cwd = backend._build_launch_command()
+            self.assertEqual(cmd, ["npx", "demo-mcp", "--stdio"])
+            self.assertEqual(cwd, str(nested))
+
+    def test_local_npm_selection_is_checked_before_global_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "config.toml"
+            cfg.write_text('[mcp_servers.demo]\ncommand = "npx"\nargs = ["demo-mcp"]\n')
+            before = cfg.read_bytes()
+            for manifest in ['{"name":"demo-mcp","bin":"entry.js"}', '{"directories":{"bin":"bin"}}',
+                             '{"workspaces":["packages/*"]}', '{invalid']:
+                with self.subTest(manifest=manifest), patch.object(Path, "cwd", return_value=base), \
+                        patch("cmg.doctor.install_npm_package_globally", return_value=(False, "")) as install:
+                    (base / "package.json").write_text(manifest)
+                    report = run_doctor(cfg, fix_npx=True, install_global=True, search_roots=[], node_exe="node")
+                    install.assert_not_called()
+                    self.assertEqual(report.applied_fixes, [])
+                    self.assertEqual(before, cfg.read_bytes())
+
     def test_explicit_npx_executable_keeps_both_original_launchers(self):
         with tempfile.TemporaryDirectory() as tmp:
             nm = Path(tmp) / "node_modules"
@@ -297,10 +342,11 @@ class MuxLifecycleTests(unittest.TestCase):
         # The wrapper never proxies stdout. A grandchild holds it open and
         # deliberately ignores SIGTERM. A loopback port proves it really left.
         worker = (
-            "import socket,signal,sys,time,pathlib\n"
+            "import os,socket,signal,sys,time,pathlib\n"
             "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
             "s=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
-            "ready=pathlib.Path(sys.argv[1]);ready.write_text(str(s.getsockname()[1]))\n"
+            "ready=pathlib.Path(sys.argv[1]);tmp=ready.with_suffix('.tmp')\n"
+            "tmp.write_text(f'{s.getsockname()[1]} {os.getpid()}');tmp.replace(ready)\n"
             "while ready.exists():time.sleep(.03)\n"
         )
         wrapper = (
@@ -315,23 +361,33 @@ class MuxLifecycleTests(unittest.TestCase):
             backend.ensure_started()
             reader = backend._reader_thread
             stop = threading.Thread(target=backend.shutdown, daemon=True)
+            child = None
             try:
                 until = time.monotonic() + 10
                 while time.monotonic() < until:
                     if ready.is_file() and ready.stat().st_size:
                         break
                     time.sleep(.03)
-                port = int(ready.read_text())
+                port, pid = map(int, ready.read_text().split())
+                if os.name == "nt":
+                    from cmg.windows import exited, kernel, open_process
+                    child = open_process(pid, synchronize=True)
+                    self.assertTrue(child)
+                    self.assertFalse(exited(child, 0))
                 with socket.create_connection(("127.0.0.1", port), timeout=2):
                     pass
                 stop.start()
                 stop.join(4)
                 self.assertFalse(stop.is_alive(), "shutdown waited on inherited stdout")
+                if child:
+                    self.assertTrue(exited(child, 0), "shutdown returned before the owned child exited")
                 reader.join(2)
                 self.assertFalse(reader.is_alive())
                 with self.assertRaises(OSError):
                     socket.create_connection(("127.0.0.1", port), timeout=.5).close()
             finally:
+                if child:
+                    kernel.CloseHandle(child)
                 ready.unlink(missing_ok=True)
                 if stop.ident is not None:
                     stop.join(3)

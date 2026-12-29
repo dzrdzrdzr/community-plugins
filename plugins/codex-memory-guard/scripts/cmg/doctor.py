@@ -140,15 +140,35 @@ def _candidate_node_modules_roots() -> List[Path]:
     return roots
 
 
-def npx_needs_bins(entry: Path, cwd=None) -> bool:
-    """Keep npm's own command lookup when an executable can use local shims."""
-    if any(p.name == "node_modules" and (p / ".bin").is_dir() for p in entry.parents):
+def npx_needs_bins(entry: Path) -> bool:
+    """A cached executable may call sibling shims supplied by npm."""
+    return any(p.name == "node_modules" and (p / ".bin").is_dir() for p in entry.parents)
+
+
+def _project_needs_npx(cwd, args: List[str]) -> bool:
+    """npm can select project executables even before .bin exists."""
+    package = strip_npm_version(parse_npx_package_and_extra_args(args)[0])
+    if not re.fullmatch(r"(?:@[A-Za-z0-9_-][\w.-]*/)?[A-Za-z0-9_-][\w.-]*", package):
         return True
-    project = Path(cwd).resolve() if cwd else Path.cwd()
-    return any((p / "node_modules" / ".bin").is_dir() for p in (project, *project.parents))
+    try:
+        here = Path(cwd).resolve() if cwd else Path.cwd()
+        for folder in (here, *here.parents):
+            modules = folder / "node_modules"
+            if ((modules / ".bin").is_dir() or (modules / package).exists()
+                    or (folder / ".npmrc").is_file()):
+                return True
+            manifest = folder / "package.json"
+            if not manifest.exists():
+                continue
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or any(key in data for key in ("bin", "directories", "workspaces")):
+                return True
+    except (OSError, ValueError, RecursionError):
+        return True
+    return False
 
 
-def requires_original_npx(spec: dict, command: str, args: List[str]) -> bool:
+def requires_original_npx(spec: dict, command: str, args: List[str], cwd=None) -> bool:
     """A server-local environment can select a different runner or npm cache."""
     env = spec.get("env") or {}
     return bool(spec.get("cwd") or spec.get("env_vars") or "--no-install" in args or
@@ -156,7 +176,7 @@ def requires_original_npx(spec: dict, command: str, args: List[str]) -> bool:
                 (isinstance(env, dict) and any(str(k).upper() in {
                     "PATH", "PATHEXT", "NODE_PATH", "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
                     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"
-                } for k in env)))
+                } for k in env)) or _project_needs_npx(cwd, args))
 
 
 def _node_entrypoint(path: Path) -> bool:
@@ -310,7 +330,7 @@ def run_doctor(
                 scoped, entry = True, None
             entry_str = str(entry).replace("\\", "/") if entry else ""
             if scoped:
-                rec = "Keep the original npx command to preserve this server's environment."
+                rec = "Keep npx to preserve this project's executable selection and environment."
             elif entry_str:
                 rec = "A local package entry point is available. Use doctor --fix-npx to launch it directly."
                 if fix_npx:
