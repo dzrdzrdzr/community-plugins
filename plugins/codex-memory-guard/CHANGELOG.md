@@ -2,6 +2,7 @@
 
 ## 2.3.8 — 2026-12-30
 
+- Honor the bridge working directory, answer heartbeats and keep each resource subscription until the last subscriber leaves.
 - If a cancelled call has no final response, close affected connections before a new call can run against an unexpected empty session. Only tools explicitly registered with `mux enable --stateless` can restart transparently when idle.
 - Isolate new Python bridge commands from the tool's `PYTHONHOME` and `PYTHONPATH` settings while preserving the tool's own configured environment.
 - Add a Windows comparison of one trimmed MCP process and two untouched processes after four calls each.

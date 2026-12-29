@@ -276,6 +276,9 @@ class SharedMcpBackend:
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
         self._callbacks: Dict[str, Tuple[int, Any]] = {}
+        self._subscriptions: Dict[str, set[int]] = {}
+        # Upstream request ID -> (URI, subscribe, local callers awaiting its reply).
+        self._subscription_changes: Dict[int, Tuple[str, bool, List[Tuple[int, Any]]]] = {}
         self._cancelled: Dict[int, int] = {}
         self._initializers: Dict[int, dict] = {}
         self._deferred: Optional[Tuple[int, Optional[dict]]] = None
@@ -295,7 +298,10 @@ class SharedMcpBackend:
             raise RuntimeError("Servers forwarding private environment variables require direct launch.")
         if settings.get("enabled") is False:
             raise RuntimeError("The selected server is disabled.")
-        cwd = settings.get("cwd") or self.spec.get("client_cwd") or None
+        cwd = settings.get("cwd") or None
+        # Codex already applied a relative cwd when it launched the bridge.
+        if self.spec.get("client_cwd") and (not cwd or not os.path.isabs(cwd)):
+            cwd = self.spec["client_cwd"]
         env = _base_environment()
         extra_env = settings.get("env") or {}
         scoped_path = self.spec.get("client_path") is not None
@@ -352,6 +358,8 @@ class SharedMcpBackend:
             self._initialized_notified = False
             self._pending.clear()
             self._callbacks.clear()
+            self._subscriptions.clear()
+            self._subscription_changes.clear()
             self._cancelled.clear()
             self._deferred = None
             self._progress.clear()
@@ -390,6 +398,12 @@ class SharedMcpBackend:
         with self._lock:
             self._clients.pop(client_id, None)
             self._initializers.pop(client_id, None)
+            for _, _, requests in self._subscription_changes.values():
+                requests[:] = [pair for pair in requests if pair[0] != client_id]
+            for uri, owners in list(self._subscriptions.items()):
+                owners.discard(client_id)
+                if not owners:
+                    self._release_subscription(uri)
             if self._deferred and self._deferred[0] == client_id:
                 self._deferred = (client_id, None)
             for token, (owner, _) in list(self._progress.items()):
@@ -443,14 +457,77 @@ class SharedMcpBackend:
             forwarded["params"] = {**params, "_meta": {**meta, "progressToken": mux_id}}
         return forwarded
 
+    def _send_subscription(self, msg, uri, subscribe, client=None):
+        mid = next(self._id_counter)
+        forwarded = self._remap_request(client, msg, mid) if client else {**msg, "id": mid}
+        if not self._write_backend(forwarded):
+            self._progress.pop(mid, None)
+            if client:
+                self._fail_request(client, msg["id"], "Could not queue the resource subscription change.")
+            elif self._proc is not None:
+                self.shutdown(expected=self._proc)
+            return
+        requests = [(client.client_id, msg["id"])] if client else []
+        self._subscription_changes[mid] = (uri, subscribe, requests)
+
+    def _change_subscription(self, client, msg):
+        params = msg.get("params")
+        uri = params.get("uri") if isinstance(params, dict) else None
+        if not isinstance(uri, str) or not uri:
+            self._fail_request(client, msg["id"], "A resource URI is required.")
+            return
+        subscribe = msg["method"] == "resources/subscribe"
+        for key, adding, waiters in self._subscription_changes.values():
+            if key != uri:
+                continue
+            if subscribe and adding and len(waiters) < 128:
+                waiters.append((client.client_id, msg["id"]))
+            else:
+                self._fail_request(client, msg["id"], "Subscription change in progress. Retry after completion.")
+            return
+
+        owners = self._subscriptions.get(uri, set())
+        if subscribe and owners:
+            owners.add(client.client_id)
+        elif not subscribe and (client.client_id not in owners or len(owners) > 1):
+            owners.discard(client.client_id)
+        else:
+            self._send_subscription(msg, uri, subscribe, client)
+            return
+        client.send_json({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+
+    def _release_subscription(self, uri):
+        self._subscriptions.pop(uri, None)
+        if not any(key == uri for key, _, _ in self._subscription_changes.values()):
+            self._send_subscription({"jsonrpc": "2.0", "method": "resources/unsubscribe",
+                                     "params": {"uri": uri}}, uri, False)
+
+    def _subscription_reply(self, mid, msg):
+        uri, adding, requests = self._subscription_changes.pop(mid)
+        self._progress.pop(mid, None)
+        if "result" in msg:
+            if adding:
+                owners = {cid for cid, _ in requests if cid in self._clients}
+                if owners:
+                    self._subscriptions[uri] = owners
+                else:
+                    # All waiters cancelled or disconnected before the response.
+                    self._release_subscription(uri)
+            else:
+                self._subscriptions.pop(uri, None)
+        for cid, original in requests:
+            client = self._clients.get(cid)
+            if client:
+                client.send_json({**msg, "id": original})
+
     def _restart_for_call(self, client, request):
         """Do not transfer an untagged prompt across uncertain cancellations."""
         init = self._initializers.get(client.client_id)
-        if self._pending or self._callbacks or init is None:
+        if self._pending or self._callbacks or self._subscription_changes or init is None:
             self._fail_request(client, request["id"], "Cannot isolate a cancelled call yet. Retry when idle.")
             return
 
-        if self.spec.get("stateless") is not True:
+        if self.spec.get("stateless") is not True or self._subscriptions:
             # A fresh initialize cannot restore browser handles or subscriptions.
             # Tell every caller to rebuild its session before any new call runs.
             self._fail_request(client, request["id"], "Shared session reset after cancellation. "
@@ -522,6 +599,9 @@ class SharedMcpBackend:
             if self._cancelled and self._proc is not None:
                 self._restart_for_call(client, msg)
                 return
+            if method in ("resources/subscribe", "resources/unsubscribe"):
+                self._change_subscription(client, msg)
+                return
             orig_id = msg["id"]
             mux_id = next(self._id_counter)
             self._pending[mux_id] = (client.client_id, orig_id, False)
@@ -540,6 +620,12 @@ class SharedMcpBackend:
             if has_id or not isinstance(params, dict) or type(params.get("requestId")) not in (int, str):
                 return
             rid = params["requestId"]
+            for mid, (_, _, requests) in self._subscription_changes.items():
+                if (client.client_id, rid) in requests:
+                    requests.remove((client.client_id, rid))
+                    if self._progress.get(mid, (None,))[0] == client.client_id:
+                        self._progress.pop(mid, None)
+                    return  # Another client may still need the upstream reply.
             if self._deferred and self._deferred[0] == client.client_id:
                 unsent = self._deferred[1]
                 if unsent and type(unsent["id"]) is type(rid) and unsent["id"] == rid:
@@ -632,6 +718,9 @@ class SharedMcpBackend:
             with self._lock:
                 if source is not None and source is not self._proc:
                     return
+                if mux_id in self._subscription_changes:
+                    self._subscription_reply(mux_id, msg)
+                    return
                 if self._cancelled.pop(mux_id, None) is not None:
                     return  # Terminal response is stale, but ends ambiguity.
                 route = self._pending.pop(mux_id, None)
@@ -702,7 +791,15 @@ class SharedMcpBackend:
                             owner.send_json({**msg, "params": {**params, "requestId": callback_id}})
                         break
                 return
-            targets = list(self._clients.values())
+            if msg.get("method") == "notifications/resources/updated":
+                params = msg.get("params")
+                uri = params.get("uri") if isinstance(params, dict) else None
+                if not isinstance(uri, str):
+                    return
+                targets = [self._clients[cid] for cid in self._subscriptions.get(uri, ())
+                           if cid in self._clients]
+            else:
+                targets = list(self._clients.values())
         # Only notifications, never requests or unclaimed responses, can fan out.
         if msg.get("method"):
             for client in targets:
@@ -715,13 +812,19 @@ class SharedMcpBackend:
             self.shutdown(expected=self._proc)
 
     def _route_callback(self, msg):
+        if msg["method"] == "ping":
+            if not self._write_backend({"jsonrpc": "2.0", "id": msg["id"], "result": {}}):
+                self.shutdown(expected=self._proc)
+            return
         # An MCP server request need not carry the originating tool ID. Never
         # guess between chats, including a chat whose pending call outlived it.
         if self._cancelled:
             self._reject_callback(msg["id"], "Cannot attribute a prompt during cancellation")
             return
         owners = {cid for cid, _, _ in self._pending.values()}
-        if not owners:
+        for _, _, requests in self._subscription_changes.values():
+            owners.update(cid for cid, _ in requests)
+        if not owners and not self._subscription_changes:
             owners = set(self._clients)
         target = self._clients.get(next(iter(owners))) if len(owners) == 1 else None
         if target is None:
@@ -767,6 +870,8 @@ class SharedMcpBackend:
             self._initializers.clear()
             self._pending.clear()
             self._callbacks.clear()
+            self._subscriptions.clear()
+            self._subscription_changes.clear()
             self._cancelled.clear()
             self._deferred = None
             self._progress.clear()
@@ -822,7 +927,8 @@ class McpMuxDaemon:
             if isinstance(spec, dict) and client_cwd is not None:
                 if not isinstance(client_cwd, str) or not os.path.isabs(client_cwd):
                     return None
-                if not _server_settings(server_name, spec).get("cwd"):
+                configured = _server_settings(server_name, spec).get("cwd")
+                if not configured or not os.path.isabs(configured):
                     spec = {**spec, "client_cwd": client_cwd}
             if isinstance(spec, dict) and client_path is not None:
                 if not isinstance(client_path, str) or "\0" in client_path:

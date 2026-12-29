@@ -423,6 +423,163 @@ class EnvironmentIsolationTests(unittest.TestCase):
         self.assertFalse(b._cancelled)
         first.send_json.assert_not_called()
 
+    def test_relative_workdir_preserves_the_bridge_directory(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            cfg = base / "config.toml"
+            server_dir = base / "project" / "tools"
+            server_dir.mkdir(parents=True)
+            observed = base / "observed"
+            state = base / "state"
+            spec = server("import os,sys,pathlib\np=pathlib.Path(sys.argv[1]);"
+                          "p.write_text(os.getcwd(),encoding='utf8');sys.stdin.read()", observed)
+            cfg.write_text('[mcp_servers.example]\ncwd="tools"\ncommand=' + json.dumps(spec["command"]) +
+                           '\nargs=' + json.dumps(spec["args"]) + '\n')
+            original = load_config(cfg)
+            mux.mux_enable_servers(["example"], ROOT / "scripts/codex_memory_guard.py", cfg, state, True)
+            launch = load_config(cfg)["mcp_servers"]["example"]
+            env = dict(os.environ, CODEX_HOME=str(base))
+            with subprocess.Popen([launch["command"], *launch["args"]], env=env, cwd=server_dir,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as bridge:
+                try:
+                    until = time.monotonic() + 18
+                    while not observed.exists() and time.monotonic() < until:
+                        self.assertIsNone(bridge.poll(), "the relative cwd was applied a second time")
+                        time.sleep(.05)
+                    self.assertEqual(Path(observed.read_text(encoding="utf8")), server_dir)
+                finally:
+                    bridge.stdin.close()
+                    mux.mux_stop(state)
+                    bridge.wait(timeout=10)
+            mux.mux_disable_servers(["example"], config_path=cfg, state_dir=state, apply=True)
+            self.assertEqual(load_config(cfg), original)
+
+    def test_heartbeat_works_with_multiple_idle_clients(self):
+        backend = mux.SharedMcpBackend("ping", {})
+        backend.ensure_started = Mock()
+        backend._write_backend = Mock(return_value=True)
+        clients = [Mock(client_id=i) for i in (1, 2)]
+        for client in clients:
+            backend.attach_client(client)
+        for idx in (0, "health"):
+            backend._dispatch_backend_message({"jsonrpc": "2.0", "method": "ping", "id": idx})
+            self.assertEqual(backend._write_backend.call_args.args[0],
+                             {"jsonrpc": "2.0", "id": idx, "result": {}})
+        for client in clients:
+            client.send_json.assert_not_called()
+        self.assertFalse(backend._callbacks)
+
+    def test_shared_subscription_changes_follow_acknowledgments_and_cancellations(self):
+        b = mux.SharedMcpBackend("overlap", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        first, second = Mock(client_id=1), Mock(client_id=2)
+        b.attach_client(first)
+        b.attach_client(second)
+        subscribe = {"method": "resources/subscribe", "id": 1,
+                     "params": {"uri": "test://one", "_meta": {"progressToken": 2}}}
+        change = {"method": "notifications/resources/updated", "params": {"uri": "test://one"}}
+        b.handle_client_message(first, subscribe)
+        b.handle_client_message(second, subscribe)
+        self.assertEqual(b._write_backend.call_count, 1)
+        mid = b._write_backend.call_args.args[0]["id"]
+        b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 1}})
+        b._dispatch_backend_message({"method": "notifications/progress", "params": {"progressToken": mid}})
+        b._dispatch_backend_message(change)
+        first.send_json.assert_not_called()
+        second.send_json.assert_not_called()
+        b._dispatch_backend_message({"id": mid, "result": {}})
+        b._dispatch_backend_message(change)
+        self.assertEqual([c.args[0] for c in second.send_json.call_args_list], [{"id": 1, "result": {}}, change])
+        first.send_json.assert_not_called()
+        b.handle_client_message(second, {"id": 5, "method": "resources/unsubscribe", "params": change["params"]})
+        rid = b._write_backend.call_args.args[0]["id"]
+        b._dispatch_backend_message({"id": rid, "error": {"code": -32000, "message": "Retry"}})
+        self.assertIn("error", second.send_json.call_args.args[0])
+        b._dispatch_backend_message(change)
+        self.assertEqual(second.send_json.call_args.args[0], change)
+        b.detach_client(2)
+        release = b._write_backend.call_args.args[0]
+        self.assertEqual(release["method"], "resources/unsubscribe")
+        self.assertNotEqual(release["id"], rid)
+        b._dispatch_backend_message({"id": release["id"], "result": {}})
+        b._dispatch_backend_message(change)
+        first.send_json.assert_not_called()
+
+    def test_abandoned_or_failed_resource_subscription_has_no_local_recipients(self):
+        b = mux.SharedMcpBackend("idle", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        listener, observer = Mock(client_id=1), Mock(client_id=2)
+        b.attach_client(listener)
+        b.attach_client(observer)
+        params = {"uri": "file:///temp"}
+        request = {"method": "resources/subscribe", "id": 3, "params": params}
+        b.handle_client_message(listener, request)
+        mid = b._write_backend.call_args.args[0]["id"]
+        b._dispatch_backend_message({"id": mid, "error": {"code": -32602, "message": "Invalid URI"}})
+        b._dispatch_backend_message({"method": "notifications/resources/updated", "params": params})
+        self.assertEqual(listener.send_json.call_count, 1)
+        self.assertIn("error", listener.send_json.call_args.args[0])
+        b.handle_client_message(listener, request)
+        next_id = b._write_backend.call_args.args[0]["id"]
+        self.assertNotEqual(mid, next_id)
+        b.detach_client(1)
+        b._dispatch_backend_message({"id": next_id, "result": {}})
+        release = b._write_backend.call_args.args[0]
+        self.assertEqual(release["method"], "resources/unsubscribe")
+        b._dispatch_backend_message({"id": release["id"], "result": {}})
+        b._dispatch_backend_message({"method": "notifications/resources/updated", "params": params})
+        observer.send_json.assert_not_called()
+        self.assertFalse(b._subscriptions)
+        self.assertFalse(b._subscription_changes)
+
+    def test_only_subscribers_receive_updates_and_last_departure_unsubscribes(self):
+        import queue
+        code = (
+            "import sys,json\n"
+            "counts={'resources/subscribe':0,'resources/unsubscribe':0};active=False\n"
+            "def emit(**m):print(json.dumps(m),flush=True)\n"
+            "for raw in sys.stdin:\n"
+            " m=json.loads(raw);op=m['method']\n"
+            " if op in counts:counts[op]+=1;active=op=='resources/subscribe'\n"
+            " if op=='tools/call' and active:\n"
+            "  emit(method='notifications/resources/updated',params={'uri':'file:///example'})\n"
+            " emit(id=m['id'],result=dict(counts) if op=='tools/call' else {})\n"
+        )
+        b = mux.SharedMcpBackend("resources", server(code))
+        inboxes = [queue.Queue() for _ in range(3)]
+        clients = [Mock(client_id=i + 1) for i in range(3)]
+
+        def send(i, cmd, rid):
+            b.handle_client_message(clients[i], {"jsonrpc": "2.0", "method": cmd, "id": rid,
+                                                 "params": {"uri": "file:///example"}})
+
+        def receive(i):
+            return inboxes[i].get(timeout=10)
+
+        try:
+            for i, c in enumerate(clients):
+                c.send_json.side_effect = lambda m, i=i: inboxes[i].put(m) or True
+                b.attach_client(c)
+            for i in (0, 1):
+                send(i, "resources/subscribe", 7)
+                self.assertEqual(receive(i)["result"], {})
+            send(0, "resources/unsubscribe", 8)
+            self.assertEqual(receive(0)["result"], {})
+            send(1, "tools/call", 9)
+            self.assertEqual(receive(1).get("method"), "notifications/resources/updated")
+            self.assertEqual(receive(1)["result"], {"resources/subscribe": 1, "resources/unsubscribe": 0})
+            self.assertTrue(inboxes[0].empty())
+            self.assertTrue(inboxes[2].empty())
+            b.detach_client(clients[1].client_id)
+            send(0, "tools/call", 10)
+            self.assertEqual(receive(0)["result"], {"resources/subscribe": 1, "resources/unsubscribe": 1})
+            self.assertTrue(inboxes[2].empty())
+        finally:
+            b.shutdown()
+
     def test_unconfirmed_cancel_invalidates_all_clients_without_a_stateless_declaration(self):
         import socket
         code = (
