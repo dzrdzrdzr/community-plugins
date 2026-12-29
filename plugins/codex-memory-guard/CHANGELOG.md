@@ -5,6 +5,8 @@
 - Queue shared MCP writes independently so a full pipe cannot lock out responses or shutdown.
 - Keep progress specific to its originating request even when clients reuse the same token.
 - Respect a server's PATH and working directory. Reload an idle launcher's configuration after registration changes.
+- Isolate shared server environments and preserve npm helper lookup. Keep servers that require forwarded environment variables on their original transport.
+- Reserve capacity for callback replies. If a response cannot be delivered, close the affected transport instead of losing it silently.
 - Report RSS and virtual size separately on Linux and macOS. POSIX JSON no longer labels address reservations as committed memory. Windows report fields are unchanged.
 
 ## 2.3.5 — 2026-12-29

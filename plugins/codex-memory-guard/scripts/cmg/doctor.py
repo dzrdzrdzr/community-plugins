@@ -140,10 +140,19 @@ def _candidate_node_modules_roots() -> List[Path]:
     return roots
 
 
-def requires_original_npx(spec: dict, command: str) -> bool:
+def npx_needs_bins(entry: Path, cwd=None) -> bool:
+    """Keep npm's own command lookup when an executable can use local shims."""
+    if any(p.name == "node_modules" and (p / ".bin").is_dir() for p in entry.parents):
+        return True
+    project = Path(cwd).resolve() if cwd else Path.cwd()
+    return any((p / "node_modules" / ".bin").is_dir() for p in (project, *project.parents))
+
+
+def requires_original_npx(spec: dict, command: str, args: List[str]) -> bool:
     """A server-local environment can select a different runner or npm cache."""
     env = spec.get("env") or {}
-    return bool(spec.get("cwd") or "/" in command.replace("\\", "/") or
+    return bool(spec.get("cwd") or spec.get("env_vars") or "--no-install" in args or
+                "/" in command.replace("\\", "/") or
                 (isinstance(env, dict) and any(str(k).upper() in {
                     "PATH", "PATHEXT", "NODE_PATH", "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
                     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"
@@ -290,13 +299,15 @@ def run_doctor(
 
         if base_cmd in ("npx", "npx.cmd"):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
-            scoped = requires_original_npx(scfg, cmd)
+            scoped = requires_original_npx(scfg, cmd, args)
             entry = None if scoped else resolve_npm_bin_entrypoint(pkg_spec, search_roots=search_roots)
             if not scoped and not entry and fix_npx and install_global and pkg_spec:
                 ok, _ = install_npm_package_globally(pkg_spec)
                 if ok:
                     entry = resolve_npm_bin_entrypoint(pkg_spec, search_roots=search_roots)
 
+            if entry and npx_needs_bins(entry):
+                scoped, entry = True, None
             entry_str = str(entry).replace("\\", "/") if entry else ""
             if scoped:
                 rec = "Keep the original npx command to preserve this server's environment."

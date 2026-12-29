@@ -309,3 +309,126 @@ class LauncherSelectionTests(unittest.TestCase):
                 self.assertFalse(b.status_dict()["running"])
             finally:
                 daemon.stop()
+
+
+class EnvironmentIsolationTests(unittest.TestCase):
+    def test_first_bridge_cannot_leak_private_values_to_another_backend(self):
+        import socket
+        from uuid import uuid4
+
+        code = (
+            "import os,sys,json\n"
+            "for line in sys.stdin:\n"
+            " result={'local_value':bool(os.getenv('CMG_PRIVATE_FIXTURE')),"
+            "'other_value':bool(os.getenv('CMG_SECOND_FIXTURE')),"
+            "'outside':bool(os.getenv('CMG_UNDECLARED_FIXTURE'))}\n"
+            " print(json.dumps({'id':json.loads(line)['id'],'result':result}))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            cfg = state / "config.toml"
+            private = uuid4().hex
+            cfg.write_text('[mcp_servers.one.env]\nCMG_PRIVATE_FIXTURE = "' + private +
+                           '"\n[mcp_servers.two.env]\nCMG_SECOND_FIXTURE = "present"\n', encoding="utf8")
+            mux.save_registry({s: {**server(code), "config_path": str(cfg)} for s in ("one", "two")}, state)
+            safe = {k: v for k, v in os.environ.items()
+                    if k.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "USERPROFILE", "TEMP", "TMP", "HOME"}}
+            safe.update(CMG_PRIVATE_FIXTURE=private, CMG_UNDECLARED_FIXTURE="present")
+            script = ROOT / "scripts/codex_memory_guard.py"
+            try:
+                with patch.dict(os.environ, safe, clear=True):
+                    info = mux.ensure_daemon_running(script, state)
+                results = {}
+                for name in ("one", "two"):
+                    with socket.create_connection((info["host"], info["port"]), timeout=10) as s, \
+                            s.makefile("rb") as r:
+                        s.sendall((json.dumps({"type": "attach", "token": info["token"],
+                                               "server": name}) + "\n").encode())
+                        self.assertTrue(json.loads(r.readline())["ok"])
+                        s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n')
+                        results[name] = json.loads(r.readline())["result"]
+                self.assertTrue(results["one"]["local_value"])
+                self.assertFalse(results["one"]["other_value"])
+                self.assertTrue(results["two"]["other_value"])
+                self.assertFalse(results["two"]["local_value"])
+                self.assertFalse(any(row["outside"] for row in results.values()))
+                for file in (mux.registry_path(state), mux.daemon_info_path(state)):
+                    self.assertNotIn(private, file.read_text(encoding="utf8"))
+            finally:
+                mux.mux_stop(state)
+
+    def test_forwarded_environment_stays_on_the_original_transport(self):
+        for names in (["EXAMPLE_SETTING"], [{"name": "EXAMPLE_SETTING", "source": "remote"}]):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                cfg = state / "config.toml"
+                value = ('["EXAMPLE_SETTING"]' if isinstance(names[0], str)
+                         else '[{ name = "EXAMPLE_SETTING", source = "remote" }]')
+                cfg.write_text('[mcp_servers.example]\ncommand = "node"\nenv_vars = ' + value + '\n')
+                before = cfg.read_bytes()
+                result = mux.mux_enable_servers(["example"], script_path=ROOT / "scripts/codex_memory_guard.py",
+                                                config_path=cfg, state_dir=state, apply=True)
+                self.assertEqual(len(result["skipped"]), 1)
+                self.assertEqual(before, cfg.read_bytes())
+                self.assertFalse(mux.registry_path(state).exists())
+
+    def test_package_with_bin_dependencies_stays_on_npx(self):
+        from cmg.doctor import run_doctor
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            modules = base / "node_modules"
+            pkg = modules / "demo-mcp"
+            pkg.mkdir(parents=True)
+            (pkg / "package.json").write_text('{"name":"demo-mcp","bin":"main.js"}')
+            (pkg / "main.js").write_text("require('child_process').execFileSync('fixture-helper');")
+            (modules / ".bin").mkdir()
+            (modules / ".bin/fixture-helper").write_text("fixture")
+            cfg = base / "config.toml"
+            for flags in ([], ["-y"], ["--no-install"]):
+                args = [*flags, "demo-mcp", "--stdio"]
+                cfg.write_text('[mcp_servers.demo]\ncommand = "npx"\nargs = ' + json.dumps(args) + '\n')
+                before = cfg.read_bytes()
+                b = mux.SharedMcpBackend("demo", load_config(cfg)["mcp_servers"]["demo"])
+                with patch("cmg.doctor._candidate_node_modules_roots", return_value=[modules]), \
+                        patch("cmg.mux.shutil.which", side_effect=lambda x: x):
+                    self.assertEqual(b._build_launch_command()[0], ["npx", *args])
+                result = run_doctor(cfg, fix_npx=True, search_roots=[modules], node_exe="node")
+                self.assertFalse(result.applied_fixes)
+                self.assertEqual(cfg.read_bytes(), before)
+
+    def test_callback_response_is_not_discarded_by_a_full_normal_queue(self):
+        b = mux.SharedMcpBackend("full", {})
+        b.ensure_started = Mock()
+        client = Mock(client_id=1)
+        b.attach_client(client)
+        b._outbox = mux._WriteBuffer()
+        for i in range(128):
+            self.assertTrue(b._outbox.offer({"method": "sample", "id": i}))
+        self.assertFalse(b._outbox.offer({"method": "sample", "id": 128}))
+        b._dispatch_backend_message({"id": 64, "method": "elicitation/create"})
+        callback = client.send_json.call_args.args[0]["id"]
+        answer = {"id": callback, "result": {"action": "decline"}}
+        b.handle_client_message(client, answer)
+        for i in range(128):
+            self.assertEqual(json.loads(b._outbox.take())["id"], i)
+        b._outbox.close(drain=True)
+        raw = b._outbox.take()
+        self.assertIsNotNone(raw)
+        self.assertEqual(json.loads(raw), {**answer, "id": 64})
+        self.assertNotIn(callback, b._callbacks)
+
+    def test_rejected_reply_preserves_route_for_retry_if_transport_is_not_started(self):
+        b = mux.SharedMcpBackend("full", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(side_effect=[False, True])
+        client = Mock(client_id=1)
+        b.attach_client(client)
+        b._dispatch_backend_message({"id": 18, "method": "sampling/createMessage"})
+        callback = client.send_json.call_args.args[0]["id"]
+        response = {"id": callback, "result": {}}
+        b.handle_client_message(client, response)
+        self.assertIn(callback, b._callbacks)
+        b.handle_client_message(client, response)
+        self.assertNotIn(callback, b._callbacks)
+        self.assertEqual(b._write_backend.call_count, 2)

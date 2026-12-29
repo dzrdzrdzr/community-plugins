@@ -29,10 +29,37 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import DEFAULT_STATE_DIR_NAME
-from .doctor import parse_npx_package_and_extra_args, requires_original_npx, resolve_npm_bin_entrypoint
+from .doctor import npx_needs_bins, parse_npx_package_and_extra_args, requires_original_npx, resolve_npm_bin_entrypoint
 from .locks import try_lock
 from .process_tree import IS_WINDOWS
 from .toml_edit import default_codex_dir, default_config_path, load_config, upsert_section_keys, write_config_safely
+
+
+# MCP backends get a small OS launch environment, never a copy of the
+# first client's application environment. Add only the target's declared env.
+_BASE_ENV_KEYS = frozenset({
+    "HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "TEMP", "TMP", "OS",
+    "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+})
+
+
+def _base_environment(exclude=()):
+    keys = _BASE_ENV_KEYS.difference(str(k).upper() for k in exclude)
+    return {key: os.environ[key] for key in keys
+            if key in os.environ and not os.environ[key].startswith("()")}
+
+
+def _server_settings(name, spec):
+    if "config_path" not in spec:
+        return spec
+    servers = load_config(Path(spec["config_path"])).get("mcp_servers", {})
+    settings = servers.get(name)
+    if not isinstance(settings, dict):
+        raise RuntimeError("The selected server is missing from the local configuration.")
+    return settings
 
 
 def default_mux_dir(state_dir: Optional[Path] = None) -> Path:
@@ -141,8 +168,13 @@ class _WriteBuffer:
         raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         with self._ready:
             # Permit a single large frame but bound the backlog of a stalled peer.
+            # Reserve response capacity so outstanding server requests can
+            # complete even after ordinary producers have filled the queue.
+            reply = "id" in msg and ("result" in msg or "error" in msg)
+            limit = 136 if reply else 128
+            byte_limit = (9 if reply else 8) * 1024 ** 2
             if self.closed or (self._frames and
-                               (len(self._frames) >= 128 or self._bytes + len(raw) > 8 * 1024 ** 2)):
+                               (len(self._frames) >= limit or self._bytes + len(raw) > byte_limit)):
                 return False
             self._frames.append(raw)
             self._bytes += len(raw)
@@ -254,16 +286,13 @@ class SharedMcpBackend:
     def _build_launch_command(self) -> Tuple[List[str], Dict[str, str], Optional[str]]:
         cmd = str(self.spec.get("command") or "")
         args = [str(a) for a in (self.spec.get("args") or [])]
-        settings = self.spec
-        if "config_path" in self.spec:
-            servers = load_config(Path(self.spec["config_path"])).get("mcp_servers", {})
-            settings = servers.get(self.server_name)
-            if not isinstance(settings, dict):
-                raise RuntimeError("The selected server is missing from the local configuration.")
+        settings = _server_settings(self.server_name, self.spec)
+        if settings.get("env_vars"):
+            raise RuntimeError("Servers forwarding private environment variables require direct launch.")
         if settings.get("enabled") is False:
             raise RuntimeError("The selected server is disabled.")
-        cwd = settings.get("cwd") or None
-        env = os.environ.copy()
+        cwd = settings.get("cwd") or self.spec.get("client_cwd") or None
+        env = _base_environment()
         extra_env = settings.get("env") or {}
         scoped_path = False
         if isinstance(extra_env, dict):
@@ -274,11 +303,11 @@ class SharedMcpBackend:
 
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
-        if base in ("npx", "npx.cmd") and not requires_original_npx(settings, cmd):
+        if base in ("npx", "npx.cmd") and not requires_original_npx(settings, cmd, args):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
             node_bin = shutil.which("node.exe") or shutil.which("node")
-            if entry and node_bin:
+            if entry and node_bin and not npx_needs_bins(entry, cwd):
                 return [node_bin, str(entry), *extra], env, cwd
 
         if os.path.dirname(cmd):
@@ -360,7 +389,7 @@ class SharedMcpBackend:
             # Keep the originating ID of a detached call until its backend reply.
             # Reusing another chat for a late server request would leak the callback.
             for callback_id, (cid, original) in list(self._callbacks.items()):
-                if cid == client_id:
+                if cid == client_id and callback_id in self._callbacks:
                     del self._callbacks[callback_id]
                     self._reject_callback(original, "Client disconnected")
             self._waiting_init_clients = [pair for pair in self._waiting_init_clients if pair[0] != client_id]
@@ -433,8 +462,7 @@ class SharedMcpBackend:
         if method == "notifications/initialized" and not has_id:
             if self._initialized_notified:
                 return
-            self._initialized_notified = True
-            self._write_backend(msg)
+            self._initialized_notified = self._write_backend(msg)
             return
 
         # 3. Standard JSON-RPC request with ID remapping
@@ -471,8 +499,12 @@ class SharedMcpBackend:
                 return
             route = self._callbacks.get(rid)
             if route and route[0] == client.client_id:
-                del self._callbacks[rid]
-                self._write_backend({**msg, "id": route[1]})
+                if self._write_backend({**msg, "id": route[1]}):
+                    del self._callbacks[rid]
+                elif self._proc is not None:
+                    # The response reserve is exhausted. Signal a transport
+                    # failure instead of leaving a live tool waiting forever.
+                    self.shutdown(expected=self._proc)
             return
         self._write_backend(msg)
 
@@ -598,8 +630,10 @@ class SharedMcpBackend:
                 client.send_json(msg)
 
     def _reject_callback(self, original_id, message):
-        self._write_backend({"jsonrpc": "2.0", "id": original_id,
-                             "error": {"code": -32000, "message": message}})
+        accepted = self._write_backend({"jsonrpc": "2.0", "id": original_id,
+                                        "error": {"code": -32000, "message": message}})
+        if not accepted and self._proc is not None:
+            self.shutdown(expected=self._proc)
 
     def _route_callback(self, msg):
         # An MCP server request need not carry the originating tool ID. Never
@@ -695,11 +729,16 @@ class McpMuxDaemon:
         self.bound_port: int = 0
         self._ownership = ExitStack()
 
-    def _get_or_create_backend(self, server_name: str) -> Optional[SharedMcpBackend]:
+    def _get_or_create_backend(self, server_name: str, *, client_cwd=None) -> Optional[SharedMcpBackend]:
         with self._lock:
             if self._stop_event.is_set():
                 return None
             spec = load_registry(self.state_dir).get(server_name)
+            if isinstance(spec, dict) and client_cwd is not None:
+                if not isinstance(client_cwd, str) or not os.path.isabs(client_cwd):
+                    return None
+                if not _server_settings(server_name, spec).get("cwd"):
+                    spec = {**spec, "client_cwd": client_cwd}
             existing = self._backends.get(server_name)
             if existing is not None:
                 if existing.spec == spec:
@@ -866,7 +905,7 @@ class McpMuxDaemon:
 
             if ctype == "attach":
                 server_name = str(hello.get("server") or "")
-                backend = self._get_or_create_backend(server_name)
+                backend = self._get_or_create_backend(server_name, client_cwd=hello.get("cwd"))
                 if backend is None:
                     conn.sendall((json.dumps({"ok": False, "error": "Server absent or previous configuration still in use"}) + "\n").encode("utf-8"))
                     conn.close()
@@ -920,6 +959,7 @@ def ensure_daemon_running(
     script_path: Path,
     state_dir: Optional[Path] = None,
     idle_timeout_sec: float = 600.0,
+    *, source_server: Optional[str] = None,
 ) -> dict:
     """Serialize the cold start until the daemon publishes a usable endpoint."""
     folder = default_mux_dir(state_dir)
@@ -927,12 +967,12 @@ def ensure_daemon_running(
     while time.monotonic() < until:
         with try_lock(folder / "start.lock") as leader:
             if leader:
-                return _ensure_started(script_path, state_dir, idle_timeout_sec)
+                return _ensure_started(script_path, state_dir, idle_timeout_sec, source_server)
         time.sleep(0.05)
     raise RuntimeError("Timed out waiting for the multiplexer startup lock.")
 
 
-def _ensure_started(script_path, state_dir, idle_timeout_sec):
+def _ensure_started(script_path, state_dir, idle_timeout_sec, source_server=None):
     info = load_daemon_info(state_dir)
     if _is_daemon_alive(info):
         assert info is not None
@@ -946,11 +986,23 @@ def _ensure_started(script_path, state_dir, idle_timeout_sec):
             py_exe = pyw
 
     cmd = [py_exe, "-I", "-B", str(script_path.resolve()), "mux"]
-    if state_dir is not None:
-        cmd.extend(["--state-dir", str(state_dir)])
+    # Pass storage explicitly so the shared daemon never relies on a
+    # client-specific CODEX_HOME or cwd. Never serialize environment values.
+    cmd.extend(["--state-dir", str(default_mux_dir(state_dir).parent.resolve())])
+    excluded = set()
+    if source_server is not None:
+        spec = load_registry(state_dir).get(source_server)
+        if not isinstance(spec, dict):
+            raise RuntimeError("Unknown shared server")
+        settings = _server_settings(source_server, spec)
+        if settings.get("env_vars"):
+            raise RuntimeError("Restore the direct launcher to forward environment variables.")
+        excluded.update(settings.get("env") or {})
     cmd.extend(["daemon", "--idle-timeout", str(int(idle_timeout_sec))])
 
     kwargs: Dict[str, Any] = {
+        "env": _base_environment(excluded),
+        "cwd": str(script_path.resolve().parent),
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -965,6 +1017,9 @@ def _ensure_started(script_path, state_dir, idle_timeout_sec):
         kwargs["start_new_session"] = True
 
     child = subprocess.Popen(cmd, **kwargs)
+    # A library caller can outlive the detached daemon. Reap it without
+    # blocking a bridge, and retain its process handle until it exits.
+    threading.Thread(target=child.wait, name="mux-daemon-wait", daemon=True).start()
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         time.sleep(0.15)
@@ -984,10 +1039,11 @@ def attach_stdio_bridge(
     idle_timeout_sec: float = 600.0,
 ) -> int:
     """Connect stdin/stdout to the shared singleton MCP backend via localhost daemon."""
-    info = ensure_daemon_running(script_path, state_dir=state_dir, idle_timeout_sec=idle_timeout_sec)
+    info = ensure_daemon_running(script_path, state_dir=state_dir, idle_timeout_sec=idle_timeout_sec,
+                                 source_server=server_name)
     with socket.create_connection((info["host"], int(info["port"])), timeout=5.0) as sock, \
             sock.makefile("rb") as reader:
-        hello = {"type": "attach", "token": info["token"], "server": server_name}
+        hello = {"type": "attach", "token": info["token"], "server": server_name, "cwd": os.getcwd()}
         sock.sendall((json.dumps(hello) + "\n").encode("utf-8"))
         sock.settimeout(None)
         ack_raw = reader.readline()
@@ -1068,6 +1124,9 @@ def mux_enable_servers(
         scfg = mcp_cfg.get(name)
         if not isinstance(scfg, dict):
             skipped.append({"server": name, "reason": "not found in config.toml"})
+            continue
+        if scfg.get("env_vars"):
+            skipped.append({"server": name, "reason": "env_vars requires direct launch for isolation"})
             continue
         if "url" in scfg and not scfg.get("command"):
             skipped.append({"server": name, "reason": "already HTTP/URL transport"})
