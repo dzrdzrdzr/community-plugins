@@ -267,6 +267,24 @@ class _PosixBackend(subprocess.Popen):
         self.wait(timeout=2)
 
 
+@dataclass
+class _SubscriptionChange:
+    uri: str
+    adding: bool
+    origin: Optional[Tuple[int, Any]]
+    waiters: List[Tuple[int, Any]]
+
+    def forget(self, client_id, request_id=None):
+        # A shared request can outlive its initiating client. A later waiter
+        # can receive the final result but cannot inherit a private prompt.
+        def matches(pair):
+            return pair[0] == client_id and (request_id is None or pair[1] == request_id)
+
+        if self.origin is not None and matches(self.origin):
+            self.origin = None
+        self.waiters[:] = [pair for pair in self.waiters if not matches(pair)]
+
+
 class SharedMcpBackend:
     """Hosts ONE stdio MCP child process and multiplexes JSON-RPC 2.0 across multiple clients."""
 
@@ -286,8 +304,7 @@ class SharedMcpBackend:
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
         self._callbacks: Dict[str, Tuple[int, Any]] = {}
         self._subscriptions: Dict[str, set[int]] = {}
-        # Upstream request ID -> (URI, subscribe, local callers awaiting its reply).
-        self._subscription_changes: Dict[int, Tuple[str, bool, List[Tuple[int, Any]]]] = {}
+        self._subscription_changes: Dict[int, _SubscriptionChange] = {}
         self._cancelled: Dict[int, int] = {}
         self._initializers: Dict[int, dict] = {}
         self._deferred: Optional[Tuple[int, Optional[dict]]] = None
@@ -410,8 +427,8 @@ class SharedMcpBackend:
         with self._lock:
             self._clients.pop(client_id, None)
             self._initializers.pop(client_id, None)
-            for _, _, requests in self._subscription_changes.values():
-                requests[:] = [pair for pair in requests if pair[0] != client_id]
+            for change in self._subscription_changes.values():
+                change.forget(client_id)
             for uri, owners in list(self._subscriptions.items()):
                 owners.discard(client_id)
                 if not owners:
@@ -479,8 +496,8 @@ class SharedMcpBackend:
             elif self._proc is not None:
                 self.shutdown(expected=self._proc)
             return
-        requests = [(client.client_id, msg["id"])] if client else []
-        self._subscription_changes[mid] = (uri, subscribe, requests)
+        origin = (client.client_id, msg["id"]) if client else None
+        self._subscription_changes[mid] = _SubscriptionChange(uri, subscribe, origin, [origin] if origin else [])
 
     def _change_subscription(self, client, msg):
         params = msg.get("params")
@@ -489,11 +506,11 @@ class SharedMcpBackend:
             self._fail_request(client, msg["id"], "A resource URI is required.")
             return
         subscribe = msg["method"] == "resources/subscribe"
-        for key, adding, waiters in self._subscription_changes.values():
-            if key != uri:
+        for change in self._subscription_changes.values():
+            if change.uri != uri:
                 continue
-            if subscribe and adding and len(waiters) < 128:
-                waiters.append((client.client_id, msg["id"]))
+            if subscribe and change.adding and len(change.waiters) < 128:
+                change.waiters.append((client.client_id, msg["id"]))
             else:
                 self._fail_request(client, msg["id"], "Subscription change in progress. Retry after completion.")
             return
@@ -510,12 +527,13 @@ class SharedMcpBackend:
 
     def _release_subscription(self, uri):
         self._subscriptions.pop(uri, None)
-        if not any(key == uri for key, _, _ in self._subscription_changes.values()):
+        if not any(change.uri == uri for change in self._subscription_changes.values()):
             self._send_subscription({"jsonrpc": "2.0", "method": "resources/unsubscribe",
                                      "params": {"uri": uri}}, uri, False)
 
     def _subscription_reply(self, mid, msg):
-        uri, adding, requests = self._subscription_changes.pop(mid)
+        change = self._subscription_changes.pop(mid)
+        uri, adding, requests = change.uri, change.adding, change.waiters
         self._progress.pop(mid, None)
         if "result" in msg:
             if adding:
@@ -632,9 +650,9 @@ class SharedMcpBackend:
             if has_id or not isinstance(params, dict) or type(params.get("requestId")) not in (int, str):
                 return
             rid = params["requestId"]
-            for mid, (_, _, requests) in self._subscription_changes.items():
-                if (client.client_id, rid) in requests:
-                    requests.remove((client.client_id, rid))
+            for mid, change in self._subscription_changes.items():
+                if (client.client_id, rid) in change.waiters:
+                    change.forget(client.client_id, rid)
                     if self._progress.get(mid, (None,))[0] == client.client_id:
                         self._progress.pop(mid, None)
                     return  # Another client may still need the upstream reply.
@@ -670,7 +688,10 @@ class SharedMcpBackend:
                     # failure instead of leaving a live tool waiting forever.
                     self.shutdown(expected=self._proc)
             return
-        self._write_backend(msg)
+        if not self._write_backend(msg) and self._proc is not None:
+            # A missed workspace or root change can leave the tool operating
+            # on stale state. Let clients reconnect to a fresh transport.
+            self.shutdown(expected=self._proc)
 
     def _fail_request(self, client: _ClientSession, orig_id: Any, message: str) -> None:
         client.send_json(
@@ -834,9 +855,12 @@ class SharedMcpBackend:
             self._reject_callback(msg["id"], "Cannot attribute a prompt during cancellation")
             return
         owners = {cid for cid, _, _ in self._pending.values()}
-        for _, _, requests in self._subscription_changes.values():
-            owners.update(cid for cid, _ in requests)
-        if not owners and not self._subscription_changes:
+        for change in self._subscription_changes.values():
+            if change.origin is None:
+                self._reject_callback(msg["id"], "Cannot attribute a prompt during subscription cleanup")
+                return
+            owners.update(cid for cid, _ in change.waiters)
+        if not owners:
             owners = set(self._clients)
         target = self._clients.get(next(iter(owners))) if len(owners) == 1 else None
         if target is None:

@@ -2,6 +2,7 @@
 
 ## 2.3.8 — 2026-12-30
 
+- Refuse unowned prompts while cancelled subscriptions are pending. Disconnect when an overloaded backend cannot accept a client notification.
 - Keep the correct profile when tools override their home directories. Reload changed working directories and environment settings after the last active client leaves.
 - Honor the bridge working directory, answer heartbeats and keep each resource subscription until the last subscriber leaves.
 - If a cancelled call has no final response, close affected connections before a new call can run against an unexpected empty session. Only tools explicitly registered with `mux enable --stateless` can restart transparently when idle.

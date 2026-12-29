@@ -566,6 +566,58 @@ class EnvironmentIsolationTests(unittest.TestCase):
             client.send_json.assert_not_called()
         self.assertFalse(backend._callbacks)
 
+    def test_cancelled_subscription_cannot_transfer_a_private_prompt(self):
+        for departure in ("cancel", "disconnect"):
+            for join in (False, True):
+                with self.subTest(departure=departure, join=join):
+                    backend = mux.SharedMcpBackend("subscriptions", {})
+                    backend.ensure_started = Mock()
+                    backend._write_backend = Mock(return_value=True)
+                    first, other = Mock(client_id=1), Mock(client_id=2)
+                    backend.attach_client(first)
+                    backend.attach_client(other)
+                    request = {"id": 1, "method": "resources/subscribe", "params": {"uri": "test://resource"}}
+                    backend.handle_client_message(first, request)
+                    change = backend._write_backend.call_args.args[0]["id"]
+                    if join:
+                        backend.handle_client_message(other, request)
+                    backend.handle_client_message(other, {"id": 2, "method": "tools/call"})
+                    if departure == "cancel":
+                        backend.handle_client_message(first, {"method": "notifications/cancelled",
+                                                             "params": {"requestId": 1}})
+                    else:
+                        backend.detach_client(1)
+                    backend._dispatch_backend_message({"id": "late", "method": "elicitation/create",
+                                                       "params": {"message": "only first"}})
+                    first.send_json.assert_not_called()
+                    other.send_json.assert_not_called()
+                    rejected = backend._write_backend.call_args.args[0]
+                    self.assertEqual(rejected["id"], "late")
+                    self.assertIn("error", rejected)
+                    self.assertFalse(backend._callbacks)
+                    backend._dispatch_backend_message({"id": change, "error": {"code": -32000, "message": "done"}})
+                    self.assertEqual(other.send_json.call_count, int(join))
+                    backend._dispatch_backend_message({"id": "safe", "method": "sampling/createMessage"})
+                    self.assertEqual(other.send_json.call_args.args[0]["method"], "sampling/createMessage")
+                    first.send_json.assert_not_called()
+                    backend.shutdown()
+
+    def test_rejected_workspace_notification_invalidates_a_stalled_transport(self):
+        backend = mux.SharedMcpBackend("full", {})
+        backend.ensure_started = Mock()
+        one, two = Mock(client_id=1), Mock(client_id=2)
+        backend.attach_client(one)
+        backend.attach_client(two)
+        proc = backend._proc = Mock()
+        backend._outbox = mux._WriteBuffer()
+        for n in range(128):
+            self.assertTrue(backend._outbox.offer({"method": "tools/call", "id": n}))
+        backend.handle_client_message(one, {"jsonrpc": "2.0", "method": "notifications/roots/list_changed"})
+        self.assertFalse(backend.status_dict()["running"])
+        proc.stop_tree.assert_called_once_with()
+        one.close.assert_called_once()
+        two.close.assert_called_once()
+
     def test_shared_subscription_changes_follow_acknowledgments_and_cancellations(self):
         b = mux.SharedMcpBackend("overlap", {})
         b.ensure_started = Mock()
