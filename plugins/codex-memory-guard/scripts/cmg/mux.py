@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -276,6 +276,9 @@ class SharedMcpBackend:
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
         self._callbacks: Dict[str, Tuple[int, Any]] = {}
+        self._cancelled: Dict[int, int] = {}
+        self._initializers: Dict[int, dict] = {}
+        self._deferred: Optional[Tuple[int, Optional[dict]]] = None
         self._progress: Dict[int, Tuple[int, Any]] = {}
         self._cached_init_result: Optional[dict] = None
         self._init_in_flight: bool = False
@@ -349,6 +352,8 @@ class SharedMcpBackend:
             self._initialized_notified = False
             self._pending.clear()
             self._callbacks.clear()
+            self._cancelled.clear()
+            self._deferred = None
             self._progress.clear()
             self._waiting_init_clients.clear()
 
@@ -384,6 +389,9 @@ class SharedMcpBackend:
     def detach_client(self, client_id: int) -> None:
         with self._lock:
             self._clients.pop(client_id, None)
+            self._initializers.pop(client_id, None)
+            if self._deferred and self._deferred[0] == client_id:
+                self._deferred = (client_id, None)
             for token, (owner, _) in list(self._progress.items()):
                 if owner == client_id:
                     del self._progress[token]
@@ -435,6 +443,29 @@ class SharedMcpBackend:
             forwarded["params"] = {**params, "_meta": {**meta, "progressToken": mux_id}}
         return forwarded
 
+    def _restart_for_call(self, client, request):
+        """Do not transfer an untagged prompt across uncertain cancellations."""
+        init = self._initializers.get(client.client_id)
+        if self._pending or self._callbacks or init is None:
+            self._fail_request(client, request["id"], "Cannot isolate a cancelled call yet. Retry when idle.")
+            return
+
+        # No live call is being replayed. Preserve the client sockets and
+        # initialize a new stateless server before forwarding the unsent call.
+        previous, self._proc = self._proc, None
+        if self._outbox:
+            self._outbox.close()
+            self._outbox = None
+        try:
+            previous.stop_tree()
+            self.ensure_started()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            self._fail_request(client, request["id"], "Could not restart the shared tool")
+            self.shutdown()
+            return
+        self._deferred = (client.client_id, request)
+        self._route_client_message(client, init)
+
     def _route_client_message(self, client: _ClientSession, msg: dict) -> None:
         self._last_activity_ts = time.time()
         method = msg.get("method")
@@ -442,6 +473,7 @@ class SharedMcpBackend:
 
         # 1. Multiplex `initialize` safely: forward once, cache result for subsequent clients
         if method == "initialize" and has_id:
+            self._initializers[client.client_id] = dict(msg)
             orig_id = msg["id"]
             if self._cached_init_result is not None:
                 reply = {"jsonrpc": "2.0", "id": orig_id, "result": self._cached_init_result}
@@ -459,7 +491,10 @@ class SharedMcpBackend:
                 self._pending.pop(mux_id, None)
                 self._progress.pop(mux_id, None)
                 self._init_in_flight = False
-                self._fail_request(client, orig_id, "Backend MCP process is unavailable")
+                if self._deferred:
+                    self.shutdown()
+                else:
+                    self._fail_request(client, orig_id, "Backend MCP process is unavailable")
             return
 
         # 2. Absorb duplicate `notifications/initialized`
@@ -473,6 +508,12 @@ class SharedMcpBackend:
 
         # 3. Standard JSON-RPC request with ID remapping
         if has_id and method:
+            if self._deferred:
+                self._fail_request(client, msg["id"], "Shared tool is reinitializing. Retry this request.")
+                return
+            if self._cancelled and self._proc is not None:
+                self._restart_for_call(client, msg)
+                return
             orig_id = msg["id"]
             mux_id = next(self._id_counter)
             self._pending[mux_id] = (client.client_id, orig_id, False)
@@ -491,12 +532,18 @@ class SharedMcpBackend:
             if has_id or not isinstance(params, dict) or type(params.get("requestId")) not in (int, str):
                 return
             rid = params["requestId"]
+            if self._deferred and self._deferred[0] == client.client_id:
+                unsent = self._deferred[1]
+                if unsent and type(unsent["id"]) is type(rid) and unsent["id"] == rid:
+                    self._deferred = (client.client_id, None)
+                    return
             matches = [mid for mid, (cid, oid, init) in self._pending.items()
                        if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
             if len(matches) == 1:
                 if self._write_backend({**msg, "params": {**params, "requestId": matches[0]}}):
                     # A cancelled request need not receive a terminal response.
                     # Retire its unique upstream ID before a client can reuse its local one.
+                    self._cancelled[matches[0]] = client.client_id
                     self._pending.pop(matches[0], None)
                     self._progress.pop(matches[0], None)
                 elif self._proc is not None:
@@ -577,6 +624,8 @@ class SharedMcpBackend:
             with self._lock:
                 if source is not None and source is not self._proc:
                     return
+                if self._cancelled.pop(mux_id, None) is not None:
+                    return  # Terminal response is stale, but ends ambiguity.
                 route = self._pending.pop(mux_id, None)
                 self._progress.pop(mux_id, None)
                 if route is None:
@@ -591,6 +640,17 @@ class SharedMcpBackend:
                 else:
                     waiters = []
                 target = self._clients.get(cid)
+                if is_init and self._deferred is not None:
+                    _, unsent = self._deferred
+                    self._deferred = None
+                    if self._cached_init_result is None or not self._write_backend(
+                            {"jsonrpc": "2.0", "method": "notifications/initialized"}):
+                        self.shutdown(expected=source)
+                        return
+                    self._initialized_notified = True
+                    if target and unsent:
+                        self._route_client_message(target, unsent)
+                    target = None  # This handshake is internal.
                 waiter_targets = [(self._clients.get(wcid), woid) for wcid, woid in waiters]
 
             if target:
@@ -649,6 +709,9 @@ class SharedMcpBackend:
     def _route_callback(self, msg):
         # An MCP server request need not carry the originating tool ID. Never
         # guess between chats, including a chat whose pending call outlived it.
+        if self._cancelled:
+            self._reject_callback(msg["id"], "Cannot attribute a prompt during cancellation")
+            return
         owners = {cid for cid, _, _ in self._pending.values()}
         if not owners:
             owners = set(self._clients)
@@ -693,8 +756,11 @@ class SharedMcpBackend:
             self._initialized_notified = False
             clients = list(self._clients.values())
             self._clients.clear()
+            self._initializers.clear()
             self._pending.clear()
             self._callbacks.clear()
+            self._cancelled.clear()
+            self._deferred = None
             self._progress.clear()
             self._waiting_init_clients.clear()
         for client in clients:
@@ -1123,6 +1189,32 @@ def _stdin_to_socket(sock: socket.socket) -> None:
             pass
 
 
+@contextmanager
+def _wait_for_mapping_lock(path):
+    deadline = time.monotonic() + 12
+    while True:
+        with try_lock(path) as owned:
+            if owned:
+                yield
+                return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Another launcher update is still in progress.")
+        time.sleep(0.05)
+
+
+@contextmanager
+def _mapping_update(cfg_path, state_dir, apply):
+    if not apply:
+        yield
+        return
+    # Independent profiles may share a registry, and independent registries
+    # may target the same profile. Acquire both in the same order everywhere.
+    profile = cfg_path.resolve()
+    with _wait_for_mapping_lock(default_mux_dir(state_dir) / "registry.lock"), \
+            _wait_for_mapping_lock(profile.with_name(f".{profile.name}.cmg.lock")):
+        yield
+
+
 def mux_enable_servers(
     server_names: List[str],
     script_path: Path,
@@ -1132,6 +1224,11 @@ def mux_enable_servers(
 ) -> dict:
     """Wrap selected [mcp_servers.<name>] entries in config.toml behind the singleton mux."""
     cfg_path = config_path or default_config_path()
+    with _mapping_update(cfg_path, state_dir, apply):
+        return _enable_servers(server_names, script_path, cfg_path, state_dir, apply)
+
+
+def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
     cfg = load_config(cfg_path)
     mcp_cfg = cfg.get("mcp_servers") or {}
     reg = load_registry(state_dir)
@@ -1207,6 +1304,11 @@ def mux_disable_servers(
 ) -> dict:
     """Restore mux-wrapped MCP servers back to their original config.toml definitions."""
     cfg_path = config_path or default_config_path()
+    with _mapping_update(cfg_path, state_dir, apply):
+        return _disable_servers(server_names, cfg_path, state_dir, apply)
+
+
+def _disable_servers(server_names, cfg_path, state_dir, apply):
     reg = load_registry(state_dir)
     targets = server_names if server_names else sorted(reg.keys())
     configured = load_config(cfg_path).get("mcp_servers", {})

@@ -397,6 +397,122 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 self.assertFalse(result.applied_fixes)
                 self.assertEqual(cfg.read_bytes(), before)
 
+    def test_cancellation_preserves_other_live_calls_and_rejects_ambiguous_prompts(self):
+        b = mux.SharedMcpBackend("shared", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        first, other = Mock(client_id=1), Mock(client_id=2)
+        b.attach_client(first)
+        b.attach_client(other)
+        b._proc = Mock()
+        b.handle_client_message(first, {"method": "tools/call", "id": 1})
+        a = b._write_backend.call_args.args[0]["id"]
+        b.handle_client_message(other, {"method": "tools/call", "id": 1})
+        active = b._write_backend.call_args.args[0]["id"]
+        b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 1}})
+        b._dispatch_backend_message({"method": "elicitation/create", "id": "private"})
+        first.send_json.assert_not_called()
+        other.send_json.assert_not_called()
+        self.assertIn("error", b._write_backend.call_args.args[0])
+        b.handle_client_message(other, {"method": "tools/call", "id": 2})
+        self.assertIn("error", other.send_json.call_args.args[0])
+        b._proc.stop_tree.assert_not_called()
+        b._dispatch_backend_message({"id": active, "result": {"completed": True}})
+        self.assertEqual(other.send_json.call_args.args[0], {"id": 1, "result": {"completed": True}})
+        b._dispatch_backend_message({"id": a, "result": {"late": True}})
+        self.assertFalse(b._cancelled)
+        first.send_json.assert_not_called()
+
+    def test_late_prompt_from_cancelled_chat_never_reaches_another_client(self):
+        import socket
+        with tempfile.TemporaryDirectory() as td:
+            ready, release = Path(td) / "ready", Path(td) / "release"
+            code = (
+                "import json,sys,time,pathlib,os\n"
+                "ready,release=map(pathlib.Path,sys.argv[1:])\n"
+                "def emit(**msg):print(json.dumps(msg),flush=True)\n"
+                "for line in sys.stdin:\n"
+                " m=json.loads(line)\n"
+                " if m.get('method')=='initialize':emit(id=m['id'],result={'capabilities':{}})\n"
+                " elif m.get('method')=='tools/call':\n"
+                "  tag=m['params']['tag']\n"
+                "  if tag=='first':\n"
+                "   ready.touch()\n"
+                "   while not release.exists():time.sleep(.01)\n"
+                "  emit(id='ask',method='elicitation/create',params={'message':tag})\n"
+                "  if tag=='second':\n"
+                "   answer=json.loads(sys.stdin.readline())\n"
+                "   emit(id=m['id'],result={'reply':answer['result']['action']})\n"
+            )
+            b = mux.SharedMcpBackend("isolation", server(code, ready, release))
+            channels = []
+            try:
+                for cid in (1, 2):
+                    local, peer = socket.socketpair()
+                    peer.settimeout(12)
+                    reader = peer.makefile("rb")
+                    c = mux._ClientSession(cid, local)
+                    channels.append((c, peer, reader))
+                    b.attach_client(c)
+                    b.handle_client_message(c, {"method": "initialize", "id": 1})
+                    self.assertIn("result", json.loads(reader.readline()))
+                first, second = channels[0][0], channels[1][0]
+                old_pid = b.status_dict()["pid"]
+                b.handle_client_message(first, {"method": "tools/call", "id": 7, "params": {"tag": "first"}})
+                wait_file(ready)
+                b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 7}})
+                b.handle_client_message(second, {"method": "tools/call", "id": 7, "params": {"tag": "second"}})
+                release.touch()
+                prompt = json.loads(channels[1][2].readline())
+                self.assertEqual(prompt.get("params", {}).get("message"), "second")
+                self.assertNotEqual(old_pid, b.status_dict()["pid"])
+                b.handle_client_message(second, {"id": prompt["id"], "result": {"action": "accept"}})
+                self.assertEqual(json.loads(channels[1][2].readline()), {"id": 7, "result": {"reply": "accept"}})
+                self.assertFalse(b._pending)
+            finally:
+                release.touch()
+                b.shutdown()
+                for client, peer, reader in channels:
+                    reader.close()
+                    peer.close()
+                    client.close()
+
+    def test_concurrent_enables_keep_both_profiles_recoverable(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state = base / "shared"
+            for name in ("one", "two"):
+                (base / (name + ".toml")).write_text('[mcp_servers.' + name + ']\ncommand="node"\nargs=["' + name + '.js"]\n')
+            worker = (
+                "from pathlib import Path\nimport sys,time\n"
+                "sys.path.insert(0,sys.argv[1]);from cmg import mux\n"
+                "base=Path(sys.argv[2]);name=sys.argv[3];read=mux.load_registry\n"
+                "def delayed(state):\n"
+                " data=read(state)\n"
+                " if name=='one':\n"
+                "  (base/'reading').touch();until=time.monotonic()+2\n"
+                "  while not (base/'done').exists() and time.monotonic()<until:time.sleep(.02)\n"
+                " return data\n"
+                "mux.load_registry=delayed\n"
+                "mux.mux_enable_servers([name],Path(sys.argv[1])/'codex_memory_guard.py',"
+                "base/(name+'.toml'),base/'shared',True)\n"
+                "if name=='two':(base/'done').touch()\n"
+            )
+            cmd = [sys.executable, "-B", "-I", "-c", worker, str(ROOT / "scripts"), str(base)]
+            with subprocess.Popen([*cmd, "one"]) as first:
+                wait_file(base / "reading", seconds=15)
+                subprocess.run([*cmd, "two"], check=True, timeout=18)
+                self.assertEqual(first.wait(timeout=15), 0)
+            self.assertEqual(set(mux.load_registry(state)), {"one", "two"})
+            for name in ("one", "two"):
+                path = base / (name + ".toml")
+                self.assertIn("attach", load_config(path)["mcp_servers"][name]["args"])
+                result = mux.mux_disable_servers([name], config_path=path, state_dir=state, apply=True)
+                self.assertEqual(result["restored"], [{"server": name}])
+                self.assertEqual(load_config(path)["mcp_servers"][name]["args"], [name + ".js"])
+            self.assertEqual(mux.load_registry(state), {})
+
     def test_cancelled_call_without_result_does_not_claim_the_next_callback(self):
         import socket
         code = (
@@ -404,10 +520,15 @@ class EnvironmentIsolationTests(unittest.TestCase):
             "read=lambda:json.loads(sys.stdin.readline())\n"
             "def send(**data): print(json.dumps(data),flush=True)\n"
             "init=read();send(id=init['id'],result={'capabilities':{}})\n"
-            "first=read();cancel=read();other=read()\n"
-            "assert cancel['params']['requestId']==first['id']!=other['id']\n"
-            "# Cancellation is terminal. Do not send a response to the first call.\n"
-            "send(id='confirm',method='elicitation/create',params={'message':'second'})\n"
+            "other=read()\n"
+            "if other.get('method')=='notifications/initialized':other=read()\n"
+            "if other['params']['tag']=='first':\n"
+            " cancel=read()\n"
+            " assert cancel['params']['requestId']==other['id']\n"
+            " send(method='notifications/message',params={'cancel_received':other['id']})\n"
+            " other=read()\n"
+            "assert other['params']['tag']=='second'\n"
+            "send(id='confirm',method='elicitation/create',params={'message':'second','received':other['id']})\n"
             "reply=read()\n"
             "send(id=other['id'],result={'answered':reply.get('result',{}).get('action')})\n"
             "sys.stdin.read()\n"
@@ -426,12 +547,15 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 self.assertIn("result", json.loads(reader.readline()))
             first, _, _ = channels[0]
             second, _, inbox = channels[1]
-            b.handle_client_message(first, {"method": "tools/call", "id": 2})
+            b.handle_client_message(first, {"method": "tools/call", "id": 2, "params": {"tag": "first"}})
             b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 2}})
+            cancelled = json.loads(inbox.readline())["params"]["cancel_received"]
             b.detach_client(1)
-            b.handle_client_message(second, {"method": "tools/call", "id": 2})
+            b.handle_client_message(second, {"method": "tools/call", "id": 2, "params": {"tag": "second"}})
             callback = json.loads(inbox.readline())
             self.assertEqual(callback.get("method"), "elicitation/create")
+            self.assertEqual(callback["params"]["message"], "second")
+            self.assertNotEqual(cancelled, callback["params"]["received"])
             b.handle_client_message(second, {"id": callback["id"], "result": {"action": "accept"}})
             self.assertEqual(json.loads(inbox.readline()), {"id": 2, "result": {"answered": "accept"}})
             self.assertFalse(b._pending)

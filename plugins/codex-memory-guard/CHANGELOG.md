@@ -2,7 +2,8 @@
 
 ## 2.3.7 — 2026-12-30
 
-- Retire a shared call once its cancellation is queued. A tool can omit its final response without blocking the next chat's prompt.
+- Retire cancelled request IDs and reject late prompts. Before handing an unanswered cancellation to a different caller, initialize a fresh idle backend without replaying the cancelled call.
+- Serialize shared registry and profile changes across processes so two simultaneous updates preserve both original launchers.
 - Ignore late replies to a cancelled call even when the client reuses its local request ID. Keep the existing transport-failure behavior if cancellation cannot be queued.
 
 ## 2.3.6 — 2026-12-30
