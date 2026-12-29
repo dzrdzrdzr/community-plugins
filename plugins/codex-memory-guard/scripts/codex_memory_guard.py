@@ -506,11 +506,17 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         check_uninstall_mappings(default_agents_plugins_dir(), default_codex_dir())
     except (ValueError, OSError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
-    if sys.platform == "win32":
-        from cmg.activation import configure
-        configure("disable")
-        auto_clean_setting(default_watch_dir(), "disable")
-    res = uninstall_plugin()
+
+    def deactivate():
+        if sys.platform == "win32":
+            from cmg.activation import configure
+            configure("disable")
+            auto_clean_setting(default_watch_dir(), "disable")
+
+    try:
+        res = uninstall_plugin(deactivate=deactivate)
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
     if args.json:
         _print_json(res)
     else:

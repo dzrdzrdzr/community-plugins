@@ -164,17 +164,7 @@ def _entrypoint(action):
     # Task Scheduler needs a path that survives replacement of the versioned cache.
     path = home / DEFAULT_STATE_DIR_NAME / f"desktop-{market}.py"
     if action == "enable":
-        if desktop_entry.script_for(home, market) != root / "scripts" / "codex_memory_guard.py":
-            raise RuntimeError("Cannot verify the installed marketplace version.")
-        if path.is_symlink() or path.resolve() != home.resolve() / DEFAULT_STATE_DIR_NAME / path.name:
-            raise RuntimeError("Refusing a linked desktop launcher.")
-        payload = Path(desktop_entry.__file__).read_bytes()
-        if path.exists() and not path.read_bytes().startswith(desktop_entry.MARKER):
-            raise RuntimeError("An unrelated file occupies the desktop launcher path.")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-            f.write(payload)
-        Path(f.name).replace(path)
+        desktop_entry.install_entry(path, home, market, root / "scripts" / "codex_memory_guard.py")
     return path
 
 

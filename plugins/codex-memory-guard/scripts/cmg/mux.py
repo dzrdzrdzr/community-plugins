@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import DEFAULT_STATE_DIR_NAME
+from . import DEFAULT_STATE_DIR_NAME, desktop_entry
 from .doctor import npx_needs_bins, parse_npx_package_and_extra_args, requires_original_npx, resolve_npm_bin_entrypoint
 from .locks import try_lock
 from .process_tree import IS_WINDOWS
@@ -1234,7 +1234,14 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
     reg = load_registry(state_dir)
 
     py_exe = sys.executable.replace("\\", "/")
-    script_str = str(script_path.resolve()).replace("\\", "/")
+    script = script_path.resolve()
+    launcher = script
+    for home in (default_codex_dir(), cfg_path.resolve().parent):
+        market = desktop_entry.market_name(script.parent.parent, home)
+        if market:
+            launcher = home.resolve() / DEFAULT_STATE_DIR_NAME / f"{desktop_entry.MUX_PREFIX}{market}.py"
+            break
+    prefix = ["-I", "-B"] if market else []
 
     planned: List[dict] = []
     skipped: List[dict] = []
@@ -1267,7 +1274,7 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
             "args": args,
             "config_path": str(cfg_path.resolve()),
         }
-        new_args = [script_str, "mux", "attach", name]
+        new_args = [*prefix, launcher.as_posix(), "mux", "attach", name]
         if state_dir is not None:
             new_args.extend(["--state-dir", str(state_dir.resolve()).replace("\\", "/")])
         spec["bridge"] = {"command": py_exe, "args": new_args}
@@ -1283,6 +1290,10 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
                 ["mcp_servers", item["server"]],
                 {"command": item["new_command"], "args": item["new_args"]},
             )
+        if market:
+            if not desktop_entry.enabled(home, market):
+                raise RuntimeError("Enable the installed plugin before sharing servers.")
+            desktop_entry.install_entry(launcher, home, market, script)
         save_registry(reg, state_dir)
         bak = write_config_safely(cfg_path, text, create_backup=True)
         if bak:

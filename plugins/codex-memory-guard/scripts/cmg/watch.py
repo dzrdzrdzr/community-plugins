@@ -8,11 +8,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -74,6 +76,67 @@ def _is_pid_running(pid: int) -> bool:
 
 def _watch_lock(directory: Path):
     return try_lock(directory / "watch.lock")
+
+
+def _runtime_id(root: Path) -> str:
+    # Identify the installation without storing a private filesystem path.
+    return hashlib.sha256(os.fsencode(os.path.normcase(str(root.resolve())))).hexdigest()
+
+
+def _monitor_exited(pid: int) -> bool:
+    if IS_WINDOWS:
+        from .windows import exited, kernel, open_process
+        handle = open_process(pid, synchronize=True)
+        if not handle:
+            import ctypes
+            return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: PID no longer exists
+        try:
+            return exited(handle, 0)
+        finally:
+            kernel.CloseHandle(handle)
+    # A child can remain a zombie until its parent waits for it.
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, timeout=2)
+    return (result.returncode == 1 and not result.stderr.strip()) or (
+        result.returncode == 0 and result.stdout.strip().startswith(b"Z"))
+
+
+@contextmanager
+def pause_for_uninstall(directory: Path, roots):
+    """Only signal the watcher belonging to a runtime about to be removed."""
+    if not directory.exists():
+        yield
+        return
+    pf = _pid_file(directory)
+    with _watch_lock(directory) as acquired:
+        if acquired:
+            yield
+            return
+    try:
+        pid = int(pf.read_text(encoding="utf-8"))
+        owner = pf.with_suffix(".owner").read_text(encoding="ascii")
+        owner_pid, runtime = owner.split()
+        if pid < 1 or int(owner_pid) != pid or len(runtime) != 64 or not bytes.fromhex(runtime):
+            raise ValueError
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cannot identify the active monitor. Run 'watch stop' before uninstalling.") from exc
+    if runtime not in {_runtime_id(root) for root in roots}:
+        yield
+        return
+
+    # A later watcher could take the same state lock. Never send it a generic stop.
+    request = directory / f"watch.{pid}.{runtime}.stop"
+    request.touch()
+    try:
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            with _watch_lock(directory) as acquired:
+                if acquired and not pf.exists() and _monitor_exited(pid):
+                    yield
+                    return
+            time.sleep(0.05)
+        raise RuntimeError("The monitor has not exited. Stop it before retrying uninstall.")
+    finally:
+        request.unlink(missing_ok=True)
 
 
 def _enabled() -> bool:
@@ -239,17 +302,25 @@ def run_watch_loop(
         if not acquired:
             return 0
         stop.unlink(missing_ok=True)
+        runtime = _runtime_id(Path(__file__).resolve().parents[2])
+        request = pf.parent / f"watch.{os.getpid()}.{runtime}.stop"
+        request.unlink(missing_ok=True)
+        identity = pf.with_suffix(".owner")
+        identity.write_text(f"{os.getpid()} {runtime}", encoding="ascii")
         pf.write_text(str(os.getpid()), encoding="utf-8")
         cleaner = None
         alerts = {}
 
+        def stopping():
+            return stop.exists() or request.exists()
+
         def allowed():
-            return (bool(desktop) and not stop.exists() and not exited(desktop[1], 0)
+            return (bool(desktop) and not stopping() and not exited(desktop[1], 0)
                     and _enabled() and autoclean.setting(pf.parent))
 
         try:
             _append_log(f"Watchdog started (PID={os.getpid()}, desktop={owner}, interval={interval_sec}s, auto_reap={auto_reap}).", state_dir)
-            while not stop.exists():
+            while not stopping():
                 if desktop and (exited(desktop[1], 0) or not _enabled()):
                     break
                 try:
@@ -267,7 +338,7 @@ def run_watch_loop(
                 except Exception as exc:
                     _append_log(f"Cycle error: {type(exc).__name__}", state_dir)
                 due = time.monotonic() + max(15.0, float(interval_sec))
-                while not stop.exists() and time.monotonic() < due:
+                while not stopping() and time.monotonic() < due:
                     wait = max(0.0, min(1.0, due - time.monotonic()))
                     if desktop:
                         if exited(desktop[1], wait):
@@ -279,6 +350,7 @@ def run_watch_loop(
             pass
         finally:
             pf.unlink(missing_ok=True)
+            identity.unlink(missing_ok=True)
             stop.unlink(missing_ok=True)
             _append_log("Watchdog stopped.", state_dir)
     return 0

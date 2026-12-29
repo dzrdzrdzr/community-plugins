@@ -2,6 +2,8 @@
 
 ## 2.3.7 — 2026-12-30
 
+- Keep newly shared MCP servers available after a native plugin upgrade. The saved launcher selects the single enabled version from its original marketplace.
+- Stop the personal monitor and confirm exit before removing its runtime. Preserve a different installation's monitor. If ownership is unclear, leave the files in place.
 - Retire cancelled request IDs and reject late prompts. Before handing an unanswered cancellation to a different caller, initialize a fresh idle backend without replaying the cancelled call.
 - Serialize shared registry and profile changes across processes so two simultaneous updates preserve both original launchers.
 - Ignore late replies to a cancelled call even when the client reuses its local request ID. Keep the existing transport-failure behavior if cancellation cannot be queued.

@@ -1,6 +1,6 @@
 """Resolve a native plugin by its exact cache identity, including after upgrades.
 
-A copy of this file is the opt-in desktop entrypoint for native installations.
+Copies of this file launch desktop monitoring or a selected shared server.
 Keep it standard-library-only and independent of a versioned plugin directory.
 """
 
@@ -11,9 +11,11 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import tomllib
 
 NAME = "codex-memory-guard"
+MUX_PREFIX = "codex_memory_guard-mux-"
 MARKER = b'"""Resolve a native plugin by its exact cache identity,'
 
 
@@ -55,30 +57,56 @@ def script_for(home: Path, market: str) -> Path | None:
     except (OSError, ValueError):
         return None
 
-
-def launch(entry: Path) -> int:
-    if sys.platform != "win32" or sys.argv[1:] not in (["watch", "desktop"], ["watch", "desktop", "--no-notify"]):
-        return 1
-    import ctypes
-    if ctypes.windll.shell32.IsUserAnAdmin():
-        return 1
-    home = entry.resolve().parent.parent
-    source = entry.stem.removeprefix("desktop-")
+def enabled(home: Path, source: str) -> bool:
     try:
         with (home / "config.toml").open("rb") as handle:
             config = tomllib.load(handle)
         plugin = config.get("plugins", {}).get(f"{NAME}@{source}", {})
-        if not isinstance(plugin, dict) or plugin.get("enabled") is not True:
-            return 0
+        return isinstance(plugin, dict) and plugin.get("enabled") is True
     except (OSError, ValueError, AttributeError):
-        return 0
-    script = script_for(home, source)
+        return False
+
+
+def install_entry(path: Path, home: Path, source: str, script: Path) -> None:
+    """Publish a small, isolated Python launcher without overwriting user files."""
+    if script_for(home, source) != script:
+        raise RuntimeError("Cannot verify the installed marketplace version.")
+    if path.is_symlink() or path.resolve() != home.resolve() / "memory-guard" / path.name:
+        raise RuntimeError("Refusing a linked plugin launcher.")
+    if path.exists() and not path.read_bytes().startswith(MARKER):
+        raise RuntimeError("An unrelated file occupies the plugin launcher path.")
+    payload = Path(__file__).read_bytes()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(payload)
+    try:
+        Path(f.name).replace(path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
+
+
+def launch(entry: Path) -> int:
+    args = sys.argv[1:]
+    bridge = entry.stem.startswith(MUX_PREFIX)
+    if bridge:
+        if args[:2] != ["mux", "attach"] or not (len(args) == 3 or (len(args) == 5 and args[3] == "--state-dir")):
+            return 1
+        source = entry.stem.removeprefix(MUX_PREFIX)
+    else:
+        if sys.platform != "win32" or args not in (["watch", "desktop"], ["watch", "desktop", "--no-notify"]):
+            return 1
+        import ctypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return 1
+        source = entry.stem.removeprefix("desktop-")
+    home = entry.resolve().parent.parent
+    script = script_for(home, source) if enabled(home, source) else None
     if not script:
-        return 0
+        return 1 if bridge else 0
     os.environ["CODEX_HOME"] = str(home)
     sys.path.insert(0, str(script.parent))
     from codex_memory_guard import main
-    return main(sys.argv[1:])
+    return main(args)
 
 
 if __name__ == "__main__":

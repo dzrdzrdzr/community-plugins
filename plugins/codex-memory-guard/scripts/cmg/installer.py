@@ -6,9 +6,11 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from . import MARKETPLACE_NAME, PLUGIN_NAME, __version__
+from . import DEFAULT_STATE_DIR_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
+from .desktop_entry import MUX_PREFIX
+from .watch import pause_for_uninstall
 from .toml_edit import (
     default_codex_dir,
     parse_toml,
@@ -188,15 +190,16 @@ def check_uninstall_mappings(agents_dir: Path, codex_dir: Path) -> None:
     servers = parse_toml(cfg.read_bytes().decode("utf-8")).get("mcp_servers", {})
     roots = ((agents_dir / "plugins" / PLUGIN_NAME).resolve(),
              (codex_dir / "plugins" / "cache" / MARKETPLACE_NAME / PLUGIN_NAME).resolve())
+    bridge = codex_dir.resolve() / DEFAULT_STATE_DIR_NAME / f"{MUX_PREFIX}{MARKETPLACE_NAME}.py"
     for spec in servers.values():
         args = spec.get("args") if isinstance(spec, dict) else None
         if not isinstance(args, list) or "mux" not in args or "attach" not in args:
             continue
         for token in args[:args.index("mux")]:
             path = Path(str(token).replace("\\", "/"))
-            if path.name.lower() != "codex_memory_guard.py":
-                continue
-            if not path.is_absolute() or any(path.resolve().is_relative_to(r) for r in roots):
+            direct = path.name.lower() == "codex_memory_guard.py"
+            mapped = path.name == bridge.name and (not path.is_absolute() or path.resolve() == bridge)
+            if mapped or (direct and (not path.is_absolute() or any(path.resolve().is_relative_to(r) for r in roots))):
                 raise RuntimeError("This installation still launches shared servers. Preview 'mux disable', "
                                    "then restore the mapped servers with 'mux disable --apply' "
                                    "using the same configuration and state directory before uninstalling.")
@@ -206,6 +209,7 @@ def uninstall_plugin(
     *,
     agents_plugins_dir: Optional[Path] = None,
     codex_dir: Optional[Path] = None,
+    deactivate: Optional[Callable[[], None]] = None,
 ) -> dict:
     """Cleanly remove codex-memory-guard from ~/.agents/plugins, ~/.codex/plugins/cache, and ~/.codex/config.toml."""
     agents_dir = agents_plugins_dir or default_agents_plugins_dir()
@@ -220,22 +224,27 @@ def uninstall_plugin(
     if cache.is_dir():
         for child in cache.iterdir():
             _check_folder(child)
+    text = cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else ""
+    new_text = remove_section(text, ["plugins", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"]) if text else text
+    roots = [local, *cache.iterdir()] if cache.is_dir() else [local]
     backup_path = ""
-    if cfg_path.exists():
-        text = cfg_path.read_bytes().decode("utf-8")
-        new_text = remove_section(text, ["plugins", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"])
+    with pause_for_uninstall(c_dir / DEFAULT_STATE_DIR_NAME, roots):
+        if deactivate:
+            deactivate()
+        if (cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else "") != text:
+            raise RuntimeError("Configuration changed while waiting for the monitor.")
         if new_text != text:
             bak = write_config_safely(cfg_path, new_text, create_backup=True)
             if bak:
                 backup_path = str(bak)
 
-    removed_paths = []
-    for p in (local, cache):
-        if p.exists():
-            shutil.rmtree(p)
-            removed_paths.append(str(p))
+        removed_paths = []
+        for p in (local, cache):
+            if p.exists():
+                shutil.rmtree(p)
+                removed_paths.append(str(p))
 
-    marketplace_updated = _remove_from_marketplace(agents_dir / "marketplace.json", PLUGIN_NAME)
+        marketplace_updated = _remove_from_marketplace(agents_dir / "marketplace.json", PLUGIN_NAME)
 
     return {
         "uninstalled": True,

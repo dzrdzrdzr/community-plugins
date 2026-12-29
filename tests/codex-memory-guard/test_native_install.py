@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -57,6 +59,127 @@ class NativeInstallTests(unittest.TestCase):
             self.assertTrue((bundle / name).is_file(), name)
         for excluded in [".git", ".agents", "tests"]:
             self.assertFalse((bundle / excluded).exists())
+
+    def test_persisted_mux_bridge_follows_one_enabled_version(self):
+        from cmg import mux
+        from cmg.toml_edit import load_config
+        script = self.package / "scripts/codex_memory_guard.py"
+        script.write_text('def main(args):\n print("first")\n return 0\nif __name__ == "__main__": raise SystemExit(main([]))\n')
+        with self.config.open("a") as cfg:
+            cfg.write('[mcp_servers.demo]\ncommand = "node"\nargs = ["example.js"]\n')
+        before = self.config.read_bytes()
+        mux.mux_enable_servers(["demo"], script_path=script, config_path=self.config)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertFalse((self.home / "memory-guard").exists())
+        mux.mux_enable_servers(["demo"], script_path=script, config_path=self.config, apply=True)
+        spec = load_config(self.config)["mcp_servers"]["demo"]
+        command = [spec["command"], *spec["args"]]
+
+        def invoke():
+            return subprocess.run(command, capture_output=True, timeout=14)
+
+        self.assertEqual(invoke().stdout.strip(), b"first")
+        self.package.rename(self.home / "retired")
+        later = self.make_version("9.0.0")
+        (later / "scripts/codex_memory_guard.py").write_text('def main(args):\n print("second")\n return 0\nif __name__ == "__main__": raise SystemExit(main([]))\n')
+        self.assertEqual(invoke().stdout.strip(), b"second")
+        self.assertNotIn(str(self.package).replace("\\", "/"), " ".join(command).replace("\\", "/"))
+        duplicate = self.make_version("9.0.1")
+        self.assertNotEqual(invoke().returncode, 0)
+        duplicate.rename(self.home / "unused")
+        self.config.write_text(self.config.read_text().replace("enabled=true", "enabled=false"))
+        self.assertNotEqual(invoke().returncode, 0)
+        mux.mux_disable_servers(["demo"], config_path=self.config, apply=True)
+        self.assertEqual(load_config(self.config)["mcp_servers"]["demo"]["args"], ["example.js"])
+
+    def test_mux_launcher_preserves_an_unrelated_file(self):
+        from cmg import mux
+        reserved = self.home / "memory-guard/codex_memory_guard-mux-community-plugins.py"
+        reserved.parent.mkdir()
+        reserved.write_text("# other file")
+        with self.config.open("a") as cfg:
+            cfg.write('[mcp_servers.demo]\ncommand = "node"\nargs = ["example.js"]\n')
+        before = self.config.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "unrelated"):
+            mux.mux_enable_servers(["demo"], script_path=self.package / "scripts/codex_memory_guard.py",
+                                   config_path=self.config, apply=True)
+        self.assertEqual(before, self.config.read_bytes())
+        self.assertFalse(mux.registry_path().exists())
+        self.assertEqual(reserved.read_text(), "# other file")
+
+    def personal_install(self):
+        from cmg.installer import install_plugin
+        profile = self.home.parent / "personal"
+        opts = dict(agents_plugins_dir=profile / ".agents/plugins", codex_dir=profile / ".codex")
+        result = install_plugin(ROOT, **opts)
+        return opts, result
+
+    @contextlib.contextmanager
+    def manual_monitor(self, script, codex_dir):
+        profile = codex_dir.parent
+        state = codex_dir / "memory-guard"
+        env = dict(os.environ, HOME=str(profile), USERPROFILE=str(profile),
+                   CODEX_HOME=str(codex_dir), PYTHONDONTWRITEBYTECODE="1")
+        with subprocess.Popen([sys.executable, "-I", "-B", str(script), "watch", "run",
+                               "--no-notify", "--interval", "180"], env=env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as monitor:
+            try:
+                deadline = time.monotonic() + 20
+                while not (state / "watch-status.json").exists() and time.monotonic() < deadline:
+                    self.assertIsNone(monitor.poll())
+                    time.sleep(.05)
+                status = json.loads((state / "watch-status.json").read_text(encoding="utf8"))
+                self.assertEqual(status["pid"], monitor.pid)
+                self.assertFalse(status["auto_reap"])
+                yield monitor, state
+            finally:
+                if monitor.poll() is None:
+                    (state / "watch.stop").touch()
+                    monitor.wait(timeout=8)
+
+    def test_uninstall_stops_the_running_personal_monitor(self):
+        from cmg.installer import uninstall_plugin
+        for key in ("agents_plugin_dir", "codex_cache_dir"):
+            with self.subTest(install=key):
+                opts, result = self.personal_install()
+                script = Path(result[key]) / "scripts/codex_memory_guard.py"
+                state = opts["codex_dir"] / "memory-guard"
+                (state / "watch-status.json").unlink(missing_ok=True)
+                with self.manual_monitor(script, opts["codex_dir"]) as (monitor, state):
+                    self.assertTrue(uninstall_plugin(**opts)["uninstalled"])
+                    self.assertEqual(monitor.wait(timeout=3), 0)
+                    self.assertFalse((state / "watch.pid").exists())
+                    self.assertFalse((state / "watch.owner").exists())
+                    self.assertFalse(script.exists())
+                    self.assertIn("Watchdog stopped.", (state / "watch.log").read_text())
+
+    def test_uninstall_preserves_a_different_running_monitor(self):
+        from cmg.installer import uninstall_plugin
+        opts, result = self.personal_install()
+        script = ROOT / "scripts/codex_memory_guard.py"
+        with self.manual_monitor(script, opts["codex_dir"]) as (monitor, state):
+            self.assertTrue(uninstall_plugin(**opts)["uninstalled"])
+            self.assertFalse(Path(result["agents_plugin_dir"]).exists())
+            self.assertIsNone(monitor.poll())
+            self.assertEqual(int((state / "watch.pid").read_text()), monitor.pid)
+            self.assertFalse(list(state.glob("*.stop")))
+
+    def test_uninstall_refuses_an_unidentified_live_monitor(self):
+        from cmg.installer import uninstall_plugin
+        opts, result = self.personal_install()
+        cfg = opts["codex_dir"] / "config.toml"
+        initial = cfg.read_bytes()
+        state = opts["codex_dir"] / "memory-guard"
+        with watch._watch_lock(state) as acquired:
+            self.assertTrue(acquired)
+            (state / "watch.pid").write_text(str(os.getpid()))
+            with self.assertRaisesRegex(RuntimeError, "watch stop"):
+                uninstall_plugin(**opts, deactivate=lambda: self.fail("trigger changed before ownership check"))
+            self.assertEqual(cfg.read_bytes(), initial)
+            self.assertTrue(Path(result["agents_plugin_dir"]).exists())
+            self.assertTrue(Path(result["codex_cache_dir"]).exists())
+            self.assertFalse(list(state.glob("*.stop")))
 
     def test_custom_home_and_exact_cache_identity(self):
         self.assertEqual(default_codex_dir(), self.home)
