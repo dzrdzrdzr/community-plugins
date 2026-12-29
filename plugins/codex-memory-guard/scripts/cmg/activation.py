@@ -44,7 +44,7 @@ def _shortcut():
     return default_codex_dir() / DEFAULT_STATE_DIR_NAME / "desktop-preview.lnk"
 
 
-def _shell_link(interpreter, script, *, create=False):
+def _shell_link(interpreter, script, *, create=False, removing=False):
     """Build or check a user shortcut without running any plugin code elevated."""
     link = _shortcut()
     if not create and not link.is_file():
@@ -63,13 +63,17 @@ if (a(3) === 'create') {
     link.Save();
     link = shell.CreateShortcut(a(0));
 }
-WScript.Quit(link.TargetPath.toLowerCase() == a(1).toLowerCase() && link.Arguments == args ? 0 : 1);
+var target = link.TargetPath.toLowerCase(), sep = String.fromCharCode(92);
+var prior = a(3) === 'remove' && link.Description === 'Codex Memory Guard desktop preview'
+    && target.charAt(1) === ':' && target.charAt(2) === sep
+    && target.slice(target.lastIndexOf(sep) + 1) === 'pythonw.exe';
+WScript.Quit((target === a(1).toLowerCase() || prior) && link.Arguments === args ? 0 : 1);
 """
     with tempfile.TemporaryDirectory(prefix="cmg-") as folder:
         helper = Path(folder) / "shortcut.js"
         helper.write_text(js, encoding="ascii")
         check = subprocess.run([SYSTEM / "cscript.exe", "//NoLogo", "//B", helper, link,
-                                interpreter, script, "create" if create else "check"],
+                                interpreter, script, "create" if create else ("remove" if removing else "check")],
                                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
     return check.returncode == 0
 
@@ -143,14 +147,21 @@ def _register_change(args):
         kernel.CloseHandle(process)
 
 
-def _matches(current, expected, *, allow_disabled=False):
+def _matches(current, expected, *, removing=False):
     # schtasks /Query /XML omits default values such as LeastPrivilege and Enabled.
-    keys = ("Subscription", "Command", "Arguments", "UserId", "LogonType", "ExecutionTimeLimit",
+    command = current.findtext(".//{*}Command") or ""
+    required = expected.findtext(".//{*}Command") or ""
+    # A Python upgrade can move pythonw.exe. Only removal may accept the
+    # old interpreter, with the exact same user, trigger and script arguments.
+    prior = (removing and Path(command).is_absolute() and Path(required).is_absolute()
+             and Path(command).name.lower() == Path(required).name.lower() == "pythonw.exe")
+    keys = ("Description", "Subscription", "Arguments", "UserId", "LogonType", "ExecutionTimeLimit",
             "DisallowStartIfOnBatteries", "StopIfGoingOnBatteries")
     return (
         len(current.findall(".//{*}Actions/*")) == len(current.findall(".//{*}Triggers/*")) == 1
         and current.findtext(".//{*}RunLevel", "LeastPrivilege") == "LeastPrivilege"
-        and all(e.text == "true" or (allow_disabled and e.text == "false")
+        and (command == required or prior)
+        and all(e.text == "true" or (removing and e.text == "false")
                 for e in current.findall(".//{*}Enabled"))
         and all(current.findtext(".//{*}" + k) == expected.findtext(".//{*}" + k) for k in keys)
     )
@@ -178,11 +189,11 @@ def configure(action):
     via_shell = sid.endswith("-500")
     migrate = (via_shell and current is not None and
                _matches(current, ET.fromstring(task_xml(sid, interpreter, script, direct=True)),
-                        allow_disabled=action == "disable"))
+                        removing=action == "disable"))
     if current is not None and action != "status" and not migrate:
         same = _matches(current, ET.fromstring(task_xml(sid, interpreter, script)),
-                        allow_disabled=action == "disable")
-        if not same or (via_shell and not _shell_link(interpreter, script)):
+                        removing=action == "disable")
+        if not same or (via_shell and not _shell_link(interpreter, script, removing=action == "disable")):
             raise RuntimeError("A different install owns desktop activation. Disable it from that install first.")
     if action == "enable" and via_shell:
         if c.windll.shell32.IsUserAnAdmin():
@@ -204,7 +215,7 @@ def configure(action):
         current = _registered(name)
         if current is not None:
             raise RuntimeError("The scheduled task is still present")
-        if via_shell and _shell_link(interpreter, script):
+        if via_shell and _shell_link(interpreter, script, removing=True):
             _shortcut().unlink(missing_ok=True)
     if action == "disable" and script.name.startswith("desktop-") and script.is_file():
         if not script.is_symlink() and script.read_bytes().startswith(desktop_entry.MARKER):

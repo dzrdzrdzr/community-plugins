@@ -293,6 +293,9 @@ def cmd_mux(args: argparse.Namespace) -> int:
             return 0
         mode = "APPLY" if args.apply else "DRY-RUN (pass --apply to modify config.toml)"
         print(f"=== MCP Singleton Multiplexer - Enable [{mode}] ===")
+        if sys.platform == "win32" and res["planned_or_applied"]:
+            print("Windows: run 'mux daemon' outside Codex before opening chats to share this tool. "
+                  "Without it Windows Codex starts a private tool per chat.")
         if args.stateless:
             print("Stateless mode allows a fresh backend after an unacknowledged cancellation.")
         for p in res["planned_or_applied"]:
@@ -333,6 +336,8 @@ def cmd_mux(args: argparse.Namespace) -> int:
         running = bool(st.get("pid"))
         print(f"Daemon Running : {running} (PID={st.get('pid')}, Port={st.get('port')})")
         print(f"Registered     : {', '.join(st.get('registered_servers') or []) or '(none)'}")
+        if sys.platform == "win32" and not running and st.get("registered_servers"):
+            print("Windows Codex uses private tools until you start 'mux daemon' in a separate terminal.")
         for b in st.get("backends") or []:
             print(
                 f"  * {b['server']:<18} running={b['running']} pid={b['pid']} "

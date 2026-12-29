@@ -2,6 +2,8 @@
 
 ## 2.3.8 — 2026-12-30
 
+- Windows Codex chats keep independent tools when no standalone multiplexer is running. An explicitly started daemon survives closure of the first client.
+- Route workspace root queries to the client that announced the change. Recognize owned Windows tasks for removal after the Python interpreter moves.
 - Preserve unreadable registries and count verified shared workers after their first bridge exits. On supported Linux hosts, wait for detached same-user descendants still holding the backend output pipe.
 - Preserve symlinks to configuration files. Forward a pending subscription cancellation once its last waiter has left.
 - Keep personal launchers usable across upgrades with retained cache versions. Allow removal of an owned disabled Windows task. Refuse incompatible MCP client capabilities and protocol versions.

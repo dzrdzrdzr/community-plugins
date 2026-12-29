@@ -101,6 +101,45 @@ class DesktopTests(unittest.TestCase):
                         write.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_removal_accepts_an_old_python_path_but_not_a_foreign_launcher(self):
+        from cmg import activation
+        script = Path(__file__).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            link = home / "preview.lnk"
+            old = home / "previous Python" / "pythonw.exe"
+            for sid in ("S-1-5-21-100", "S-1-5-21-100-500"):
+                with self.subTest(shell=sid.endswith("-500")), \
+                        patch.object(activation, "user_sid", return_value=sid), \
+                        patch.object(activation, "_entrypoint", return_value=script), \
+                        patch.object(activation, "_shortcut", return_value=link):
+                    if sid.endswith("-500"):
+                        self.assertTrue(activation._shell_link(old, script, create=True))
+                    self.assertFalse(old.exists())
+                    owned = ET.fromstring(activation.task_xml(sid, old, script))
+                    with patch.object(activation, "_registered", return_value=owned), \
+                            patch.object(activation, "_register_change") as write:
+                        self.assertFalse(activation.configure("status")["enabled"])
+                        write.assert_not_called()
+                    with patch.object(activation, "_registered", side_effect=[owned, None]), \
+                            patch.object(activation, "_register_change") as write:
+                        self.assertFalse(activation.configure("disable")["registered"])
+                        write.assert_called_once_with(["/Delete", "/TN", activation.task_name(sid), "/F"])
+                    self.assertFalse(link.exists())
+                    for interpreter, target in ((old.with_name("other.exe"), script), (old, home / "other.py")):
+                        if sid.endswith("-500"):
+                            self.assertTrue(activation._shell_link(interpreter, target, create=True))
+                        foreign = ET.fromstring(activation.task_xml(sid, interpreter, target))
+                        with patch.object(activation, "_registered", return_value=foreign), \
+                                patch.object(activation, "_register_change") as write:
+                            with self.assertRaisesRegex(RuntimeError, "different install"):
+                                activation.configure("disable")
+                            write.assert_not_called()
+                        if sid.endswith("-500"):
+                            self.assertTrue(link.is_file())
+                            link.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
     def test_disabled_plugin_stays_off(self):
         with patch.object(watch, "load_config", return_value={"plugins": {}}), \
                 patch("cmg.windows.desktop_handle") as find:

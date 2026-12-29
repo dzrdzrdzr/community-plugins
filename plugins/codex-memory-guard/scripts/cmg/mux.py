@@ -406,6 +406,7 @@ class SharedMcpBackend:
         self._writer_thread: Optional[threading.Thread] = None
         self._clients: Dict[int, _ClientSession] = {}
         self._retired = False
+        self._roots_owner: Optional[int] = None
         self._id_counter = itertools.count(1)
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
@@ -424,7 +425,7 @@ class SharedMcpBackend:
         self._last_activity_ts: float = time.time()
         self._started_ts: float = 0.0
 
-    def _build_launch_command(self) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+    def _build_launch_command(self, *, unwrap_npx=True) -> Tuple[List[str], Dict[str, str], Optional[str]]:
         cmd = str(self.spec.get("command") or "")
         args = [str(a) for a in (self.spec.get("args") or [])]
         settings = _server_settings(self.server_name, self.spec)
@@ -452,7 +453,7 @@ class SharedMcpBackend:
 
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
-        if (base in ("npx", "npx.cmd") and env.get("PATH") == os.environ.get("PATH")
+        if (unwrap_npx and base in ("npx", "npx.cmd") and env.get("PATH") == os.environ.get("PATH")
                 and not requires_original_npx(settings, cmd, args, cwd)):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
@@ -496,6 +497,7 @@ class SharedMcpBackend:
             self._initialized_notified = False
             self._pending.clear()
             self._callbacks.clear()
+            self._roots_owner = None
             self._subscriptions.clear()
             self._subscription_changes.clear()
             self._cancelled.clear()
@@ -536,6 +538,10 @@ class SharedMcpBackend:
         with self._lock:
             self._clients.pop(client_id, None)
             self._initializers.pop(client_id, None)
+            if self._roots_owner == client_id:
+                # Never leave another client using the departed workspace.
+                self.shutdown(expected=self._proc)
+                return
             for mid, change in list(self._subscription_changes.items()):
                 self._forget_subscription(mid, change, client_id)
             for uri, owners in list(self._subscriptions.items()):
@@ -684,7 +690,7 @@ class SharedMcpBackend:
             self._fail_request(client, request["id"], "Cannot isolate a cancelled call yet. Retry when idle.")
             return
 
-        if self.spec.get("stateless") is not True or self._subscriptions:
+        if self.spec.get("stateless") is not True or self._subscriptions or self._roots_owner is not None:
             # A fresh initialize cannot restore browser handles or subscriptions.
             # Tell every caller to rebuild its session before any new call runs.
             self._fail_request(client, request["id"], "Shared session reset after cancellation. "
@@ -823,6 +829,12 @@ class SharedMcpBackend:
                     # failure instead of leaving a live tool waiting forever.
                     self.shutdown(expected=self._proc)
             return
+        if method == "notifications/roots/list_changed":
+            if self._roots_owner not in (None, client.client_id):
+                # A shared process cannot represent two changing workspaces.
+                self.shutdown(expected=self._proc)
+                return
+            self._roots_owner = client.client_id
         if not self._write_backend(msg) and self._proc is not None:
             # A missed workspace or root change can leave the tool operating
             # on stale state. Let clients reconnect to a fresh transport.
@@ -984,6 +996,9 @@ class SharedMcpBackend:
             if not self._write_backend({"jsonrpc": "2.0", "id": msg["id"], "result": {}}):
                 self.shutdown(expected=self._proc)
             return
+        if msg["method"] == "roots/list" and self._roots_owner is not None:
+            self._forward_callback(msg, self._clients.get(self._roots_owner))
+            return
         # An MCP server request need not carry the originating tool ID. Never
         # guess between chats, including a chat whose pending call outlived it.
         if self._cancelled:
@@ -998,6 +1013,9 @@ class SharedMcpBackend:
         if not owners:
             owners = set(self._clients)
         target = self._clients.get(next(iter(owners))) if len(owners) == 1 else None
+        self._forward_callback(msg, target)
+
+    def _forward_callback(self, msg, target):
         if target is None:
             self._reject_callback(msg["id"], "No unique client for this server request")
             return
@@ -1042,6 +1060,7 @@ class SharedMcpBackend:
             self._initializers.clear()
             self._pending.clear()
             self._callbacks.clear()
+            self._roots_owner = None
             self._subscriptions.clear()
             self._subscription_changes.clear()
             self._cancelled.clear()
@@ -1404,6 +1423,36 @@ def _ensure_started(script_path, state_dir, idle_timeout_sec, source_server=None
     raise RuntimeError("Timed out waiting for codex-memory-guard mux daemon to start")
 
 
+def _windows_codex_client():
+    if not IS_WINDOWS:
+        return False
+    from .windows import entries
+    try:
+        parent = os.getppid()
+        return next((name.lower() in ("codex.exe", "chatgpt.exe") for row, name in entries()
+                     if row.pid == parent), True)
+    except (OSError, ValueError):
+        return True  # An unknown host is not a reliable owner for shared work.
+
+
+def _private_stdio(server_name, state_dir):
+    """Run only this client's configured tool within the original Windows job."""
+    spec = load_registry(state_dir).get(server_name)
+    if not isinstance(spec, dict):
+        raise RuntimeError("Unknown shared server")
+    settings = _server_settings(server_name, spec)
+    if spec.get("bridge") and spec["bridge"] != {
+            "command": settings.get("command"), "args": settings.get("args", [])}:
+        raise RuntimeError("The saved launcher has changed. Restore it before retrying.")
+    local = dict(spec, client_cwd=os.getcwd(), client_path=os.environ.get("PATH", os.defpath))
+    backend = SharedMcpBackend(server_name, local)
+    argv, env, cwd = backend._build_launch_command(unwrap_npx=False)
+    sys.stderr.write("[cmg-mux] No independent Windows daemon. Using a private tool for this chat. "
+                     "Run 'mux daemon' in a separate terminal before opening chats to share.\n")
+    return subprocess.run(argv, cwd=cwd, env=env, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr,
+                          creationflags=subprocess.CREATE_NO_WINDOW).returncode
+
+
 def attach_stdio_bridge(
     server_name: str,
     script_path: Path,
@@ -1411,8 +1460,15 @@ def attach_stdio_bridge(
     idle_timeout_sec: float = 600.0,
 ) -> int:
     """Connect stdin/stdout to the shared singleton MCP backend via localhost daemon."""
-    info = ensure_daemon_running(script_path, state_dir=state_dir, idle_timeout_sec=idle_timeout_sec,
-                                 source_server=server_name)
+    if _windows_codex_client():
+        # A Windows Codex bridge can run in a job that closes with its chat.
+        # A child daemon in that job would disappear under the other clients.
+        info = load_daemon_info(state_dir)
+        if not _is_daemon_alive(info):
+            return _private_stdio(server_name, state_dir)
+    else:
+        info = ensure_daemon_running(script_path, state_dir=state_dir, idle_timeout_sec=idle_timeout_sec,
+                                     source_server=server_name)
     with socket.create_connection((info["host"], int(info["port"])), timeout=5.0) as sock, \
             sock.makefile("rb") as reader:
         hello = {"type": "attach", "token": info["token"], "server": server_name, "cwd": os.getcwd()}
