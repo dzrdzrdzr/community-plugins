@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.7 — 2026-12-30
+
+- Retire a shared call once its cancellation is queued. A tool can omit its final response without blocking the next chat's prompt.
+- Ignore late replies to a cancelled call even when the client reuses its local request ID. Keep the existing transport-failure behavior if cancellation cannot be queued.
+
 ## 2.3.6 — 2026-12-30
 
 - Queue shared MCP writes independently so a full pipe cannot lock out responses or shutdown.

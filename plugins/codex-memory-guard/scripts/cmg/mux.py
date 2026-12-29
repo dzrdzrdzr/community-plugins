@@ -495,6 +495,9 @@ class SharedMcpBackend:
                        if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
             if len(matches) == 1:
                 if self._write_backend({**msg, "params": {**params, "requestId": matches[0]}}):
+                    # A cancelled request need not receive a terminal response.
+                    # Retire its unique upstream ID before a client can reuse its local one.
+                    self._pending.pop(matches[0], None)
                     self._progress.pop(matches[0], None)
                 elif self._proc is not None:
                     self.shutdown(expected=self._proc)

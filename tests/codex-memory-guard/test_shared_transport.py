@@ -397,6 +397,68 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 self.assertFalse(result.applied_fixes)
                 self.assertEqual(cfg.read_bytes(), before)
 
+    def test_cancelled_call_without_result_does_not_claim_the_next_callback(self):
+        import socket
+        code = (
+            "import sys,json\n"
+            "read=lambda:json.loads(sys.stdin.readline())\n"
+            "def send(**data): print(json.dumps(data),flush=True)\n"
+            "init=read();send(id=init['id'],result={'capabilities':{}})\n"
+            "first=read();cancel=read();other=read()\n"
+            "assert cancel['params']['requestId']==first['id']!=other['id']\n"
+            "# Cancellation is terminal. Do not send a response to the first call.\n"
+            "send(id='confirm',method='elicitation/create',params={'message':'second'})\n"
+            "reply=read()\n"
+            "send(id=other['id'],result={'answered':reply.get('result',{}).get('action')})\n"
+            "sys.stdin.read()\n"
+        )
+        b = mux.SharedMcpBackend("cancel", server(code))
+        channels = []
+        try:
+            for i in (1, 2):
+                local, peer = socket.socketpair()
+                peer.settimeout(10)
+                client = mux._ClientSession(i, local)
+                reader = peer.makefile("rb")
+                channels.append((client, peer, reader))
+                b.attach_client(client)
+                b.handle_client_message(client, {"method": "initialize", "id": 1})
+                self.assertIn("result", json.loads(reader.readline()))
+            first, _, _ = channels[0]
+            second, _, inbox = channels[1]
+            b.handle_client_message(first, {"method": "tools/call", "id": 2})
+            b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 2}})
+            b.detach_client(1)
+            b.handle_client_message(second, {"method": "tools/call", "id": 2})
+            callback = json.loads(inbox.readline())
+            self.assertEqual(callback.get("method"), "elicitation/create")
+            b.handle_client_message(second, {"id": callback["id"], "result": {"action": "accept"}})
+            self.assertEqual(json.loads(inbox.readline()), {"id": 2, "result": {"answered": "accept"}})
+            self.assertFalse(b._pending)
+        finally:
+            b.shutdown()
+            for client, peer, reader in channels:
+                reader.close()
+                peer.close()
+                client.close()
+
+    def test_late_cancelled_reply_cannot_complete_a_reused_client_id(self):
+        b = mux.SharedMcpBackend("fixture", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        client = Mock(client_id=1)
+        b.attach_client(client)
+        b.handle_client_message(client, {"method": "tools/call", "id": 0})
+        old = b._write_backend.call_args.args[0]["id"]
+        b.handle_client_message(client, {"method": "notifications/cancelled", "params": {"requestId": 0}})
+        b.handle_client_message(client, {"method": "tools/call", "id": 0})
+        new = b._write_backend.call_args.args[0]["id"]
+        self.assertNotEqual(old, new)
+        b._dispatch_backend_message({"id": old, "result": "late"})
+        client.send_json.assert_not_called()
+        b._dispatch_backend_message({"id": new, "result": "current"})
+        client.send_json.assert_called_once_with({"id": 0, "result": "current"})
+
     def test_cancellation_has_capacity_when_the_normal_queue_is_full(self):
         b = mux.SharedMcpBackend("one", {})
         b.ensure_started = Mock()
