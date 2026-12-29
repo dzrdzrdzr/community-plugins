@@ -140,6 +140,16 @@ def _candidate_node_modules_roots() -> List[Path]:
     return roots
 
 
+def requires_original_npx(spec: dict, command: str) -> bool:
+    """A server-local environment can select a different runner or npm cache."""
+    env = spec.get("env") or {}
+    return bool(spec.get("cwd") or "/" in command.replace("\\", "/") or
+                (isinstance(env, dict) and any(str(k).upper() in {
+                    "PATH", "PATHEXT", "NODE_PATH", "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
+                    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"
+                } for k in env)))
+
+
 def _node_entrypoint(path: Path) -> bool:
     """A bin may be a native executable or a script for a different interpreter."""
     try:
@@ -280,14 +290,17 @@ def run_doctor(
 
         if base_cmd in ("npx", "npx.cmd"):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
-            entry = resolve_npm_bin_entrypoint(pkg_spec, search_roots=search_roots)
-            if not entry and fix_npx and install_global and pkg_spec:
+            scoped = requires_original_npx(scfg, cmd)
+            entry = None if scoped else resolve_npm_bin_entrypoint(pkg_spec, search_roots=search_roots)
+            if not scoped and not entry and fix_npx and install_global and pkg_spec:
                 ok, _ = install_npm_package_globally(pkg_spec)
                 if ok:
                     entry = resolve_npm_bin_entrypoint(pkg_spec, search_roots=search_roots)
 
             entry_str = str(entry).replace("\\", "/") if entry else ""
-            if entry_str:
+            if scoped:
+                rec = "Keep the original npx command to preserve this server's environment."
+            elif entry_str:
                 rec = "A local package entry point is available. Use doctor --fix-npx to launch it directly."
                 if fix_npx:
                     pending_edits.append((name, norm_node, [entry_str, *extra]))

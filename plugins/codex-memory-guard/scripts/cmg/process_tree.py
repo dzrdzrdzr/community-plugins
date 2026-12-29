@@ -27,11 +27,12 @@ class ProcessInfo:
     creation_ts: float
     private_ws_bytes: int
     working_set_bytes: int
-    commit_bytes: int
+    commit_bytes: Optional[int]
     cpu_seconds: float
     handles: int = 0
     threads: int = 0
     executable_path: str = ""
+    virtual_size_bytes: Optional[int] = None
 
     @property
     def private_ws_mb(self) -> float:
@@ -42,21 +43,32 @@ class ProcessInfo:
         return round(self.working_set_bytes / (1024 * 1024), 1)
 
     @property
-    def commit_mb(self) -> float:
-        return round(self.commit_bytes / (1024 * 1024), 1)
+    def commit_mb(self) -> Optional[float]:
+        return None if self.commit_bytes is None else round(self.commit_bytes / (1024 * 1024), 1)
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d.pop("command_line")
         d.pop("executable_path")
-        d["private_ws_mb"] = self.private_ws_mb
-        d["working_set_mb"] = self.working_set_mb
-        d["commit_mb"] = self.commit_mb
+        if self.virtual_size_bytes is None:
+            del d["virtual_size_bytes"]
+        else:
+            del d["commit_bytes"], d["private_ws_bytes"]
+            d["rss_bytes"] = d.pop("working_set_bytes")
+        d.update(memory_fields(self))
         if self.creation_ts > 0:
             d["created_iso"] = datetime.fromtimestamp(self.creation_ts).isoformat(timespec="seconds")
         else:
             d["created_iso"] = ""
         return d
+
+
+def memory_fields(proc) -> dict:
+    if proc.virtual_size_bytes is not None:
+        return {"rss_mb": proc.working_set_mb,
+                "virtual_size_mb": round(proc.virtual_size_bytes / 1024 ** 2, 1)}
+    return {"private_ws_mb": proc.private_ws_mb, "working_set_mb": proc.working_set_mb,
+            "commit_mb": proc.commit_mb}
 
 
 @dataclass
@@ -70,10 +82,11 @@ class SystemMemoryInfo:
     pool_paged_bytes: int = 0
     uptime_seconds: float = 0.0
     total_process_count: int = 0
+    posix_metrics: bool = False
 
     def to_dict(self) -> dict:
         gb = 1024 ** 3
-        return {
+        data = {
             "total_gb": round(self.total_bytes / gb, 2),
             "used_gb": round(self.used_bytes / gb, 2),
             "available_gb": round(self.available_bytes / gb, 2),
@@ -85,6 +98,11 @@ class SystemMemoryInfo:
             "uptime_hours": round(self.uptime_seconds / 3600.0, 1),
             "total_process_count": self.total_process_count,
         }
+        if self.posix_metrics:
+            del data["pool_nonpaged_gb"], data["pool_paged_gb"]
+            if not self.commit_limit_bytes:
+                del data["committed_gb"], data["commit_limit_gb"]
+        return data
 
 
 def _subprocess_creationflags() -> int:
@@ -263,8 +281,8 @@ def _snapshot_posix() -> Tuple[SystemMemoryInfo, List[ProcessInfo]]:
     now = time.time()
     # Read system memory
     total_b, avail_b, uptime_s = 0, 0, 0.0
+    meminfo = {}
     if os.path.exists("/proc/meminfo"):
-        meminfo: Dict[str, int] = {}
         with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if ":" in line:
@@ -330,7 +348,8 @@ def _snapshot_posix() -> Tuple[SystemMemoryInfo, List[ProcessInfo]]:
                 creation_ts=max(0.0, now - age_s),
                 private_ws_bytes=rss_b,
                 working_set_bytes=rss_b,
-                commit_bytes=vsz_b,
+                commit_bytes=None,
+                virtual_size_bytes=vsz_b,
                 cpu_seconds=cpu_s,
             )
         )
@@ -341,6 +360,9 @@ def _snapshot_posix() -> Tuple[SystemMemoryInfo, List[ProcessInfo]]:
         used_bytes=max(0, total_b - avail_b),
         uptime_seconds=uptime_s,
         total_process_count=len(procs),
+        posix_metrics=True,
+        committed_bytes=meminfo.get("Committed_AS", 0),
+        commit_limit_bytes=meminfo.get("CommitLimit", 0) if "Committed_AS" in meminfo else 0,
     )
     return sys_info, procs
 

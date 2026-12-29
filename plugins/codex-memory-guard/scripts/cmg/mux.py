@@ -22,13 +22,14 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import DEFAULT_STATE_DIR_NAME
-from .doctor import parse_npx_package_and_extra_args, resolve_npm_bin_entrypoint
+from .doctor import parse_npx_package_and_extra_args, requires_original_npx, resolve_npm_bin_entrypoint
 from .locks import try_lock
 from .process_tree import IS_WINDOWS
 from .toml_edit import default_codex_dir, default_config_path, load_config, upsert_section_keys, write_config_safely
@@ -127,39 +128,76 @@ def _send_control_command(cmd_type: str, state_dir: Optional[Path] = None, extra
         return None
 
 
+class _WriteBuffer:
+    """One ordered stream. Producers never wait for a child or a client to read."""
+
+    def __init__(self):
+        self._ready = threading.Condition()
+        self._frames = deque()
+        self._bytes = 0
+        self.closed = False
+
+    def offer(self, msg):
+        raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        with self._ready:
+            # Permit a single large frame but bound the backlog of a stalled peer.
+            if self.closed or (self._frames and
+                               (len(self._frames) >= 128 or self._bytes + len(raw) > 8 * 1024 ** 2)):
+                return False
+            self._frames.append(raw)
+            self._bytes += len(raw)
+            self._ready.notify()
+            return True
+
+    def take(self):
+        with self._ready:
+            self._ready.wait_for(lambda: self._frames or self.closed)
+            if not self._frames:
+                return None
+            raw = self._frames.popleft()
+            self._bytes -= len(raw)
+            return raw
+
+    def close(self, *, drain=False):
+        with self._ready:
+            self.closed = True
+            if not drain:
+                self._frames.clear()
+                self._bytes = 0
+            self._ready.notify_all()
+
+
 class _ClientSession:
     def __init__(self, client_id: int, sock: socket.socket):
         self.client_id = client_id
         self.sock = sock
-        self.lock = threading.Lock()
-        self.closed = False
+        self._outbox = _WriteBuffer()
+        self._sender = threading.Thread(target=self._send_loop, name="mux-client-write", daemon=True)
+        self._sender.start()
+
+    def _send_loop(self):
+        try:
+            while (raw := self._outbox.take()) is not None:
+                self.sock.sendall(raw)
+        except OSError:
+            self.close(drain=False)
 
     def send_json(self, msg: dict) -> bool:
-        if self.closed:
-            return False
-        data = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-        with self.lock:
-            if self.closed:
-                return False
-            try:
-                self.sock.sendall(data)
-                return True
-            except OSError:
-                self.closed = True
-                return False
+        if self._outbox.offer(msg):
+            return True
+        if not self._outbox.closed:
+            self.close(drain=False)
+        return False
 
-    def close(self) -> None:
-        self.closed = True
-        # Unblock any sendall already waiting on an idle client before taking its lock.
+    def close(self, *, drain=True) -> None:
+        self._outbox.close(drain=drain)
+        if drain and threading.current_thread() is not self._sender:
+            self._sender.join(timeout=0.15)
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-        with self.lock:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
+        self.sock.close()
 
 
 class _PosixBackend(subprocess.Popen):
@@ -197,11 +235,15 @@ class SharedMcpBackend:
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen] = None
         self._reader_thread: Optional[threading.Thread] = None
+        self._outbox: Optional[_WriteBuffer] = None
+        self._writer_thread: Optional[threading.Thread] = None
         self._clients: Dict[int, _ClientSession] = {}
+        self._retired = False
         self._id_counter = itertools.count(1)
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
         self._callbacks: Dict[str, Tuple[int, Any]] = {}
+        self._progress: Dict[int, Tuple[int, Any]] = {}
         self._cached_init_result: Optional[dict] = None
         self._init_in_flight: bool = False
         self._waiting_init_clients: List[Tuple[int, Any]] = []
@@ -218,27 +260,52 @@ class SharedMcpBackend:
             settings = servers.get(self.server_name)
             if not isinstance(settings, dict):
                 raise RuntimeError("The selected server is missing from the local configuration.")
+        if settings.get("enabled") is False:
+            raise RuntimeError("The selected server is disabled.")
         cwd = settings.get("cwd") or None
         env = os.environ.copy()
         extra_env = settings.get("env") or {}
+        scoped_path = False
         if isinstance(extra_env, dict):
             for k, v in extra_env.items():
-                env[str(k)] = str(v)
+                key = str(k).upper() if IS_WINDOWS else str(k)
+                env[key] = str(v)
+                scoped_path |= key == "PATH"
 
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
-        if base in ("npx", "npx.cmd"):
+        if base in ("npx", "npx.cmd") and not requires_original_npx(settings, cmd):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
             node_bin = shutil.which("node.exe") or shutil.which("node")
             if entry and node_bin:
                 return [node_bin, str(entry), *extra], env, cwd
 
-        resolved_cmd = shutil.which(cmd) or cmd
+        if os.path.dirname(cmd):
+            resolved_cmd = os.path.abspath(os.path.join(cwd or os.curdir, cmd))
+        elif scoped_path or cwd:
+            # A relative component in PATH belongs to the server's directory.
+            paths = os.pathsep.join(os.path.abspath(os.path.join(cwd or os.curdir, entry))
+                                    for entry in os.get_exec_path(env))
+            resolved_cmd = shutil.which(cmd, path=paths)
+            if not resolved_cmd:
+                raise FileNotFoundError("Launcher not found in the selected server environment.")
+        else:
+            resolved_cmd = shutil.which(cmd) or cmd
         return [resolved_cmd, *args], env, cwd
+
+    def retire_if_idle(self) -> bool:
+        with self._lock:
+            if self._clients:
+                return False
+            self._retired = True
+        self.shutdown()
+        return True
 
     def ensure_started(self) -> None:
         with self._lock:
+            if self._retired:
+                raise RuntimeError("This launcher was replaced. Reconnect to the current server.")
             if self._proc is not None:
                 if self._proc.poll() is None:
                     return
@@ -249,6 +316,7 @@ class SharedMcpBackend:
             self._initialized_notified = False
             self._pending.clear()
             self._callbacks.clear()
+            self._progress.clear()
             self._waiting_init_clients.clear()
 
             if IS_WINDOWS:
@@ -258,6 +326,12 @@ class SharedMcpBackend:
                 self._proc = _PosixBackend(argv, env, cwd)
             self._started_ts = time.time()
             self._last_activity_ts = self._started_ts
+            self._outbox = _WriteBuffer()
+            self._writer_thread = threading.Thread(
+                target=self._stdin_loop, args=(self._proc, self._outbox),
+                name=f"mux-write-{self.server_name}", daemon=True,
+            )
+            self._writer_thread.start()
             self._reader_thread = threading.Thread(
                 target=self._stdout_loop,
                 args=(self._proc,),
@@ -266,15 +340,20 @@ class SharedMcpBackend:
             )
             self._reader_thread.start()
 
-    def attach_client(self, client: _ClientSession) -> None:
+    def attach_client(self, client: _ClientSession, *, ack=None) -> None:
         with self._lock:
             self.ensure_started()
+            if ack is not None and not client.send_json(ack):
+                raise ConnectionError("Client disconnected before attachment")
             self._clients[client.client_id] = client
             self._last_activity_ts = time.time()
 
     def detach_client(self, client_id: int) -> None:
         with self._lock:
             self._clients.pop(client_id, None)
+            for token, (owner, _) in list(self._progress.items()):
+                if owner == client_id:
+                    del self._progress[token]
             self._last_activity_ts = time.time()
             # Initialization belongs to the shared backend, even when the first
             # client has gone away. The response still serves any waiting clients.
@@ -287,23 +366,41 @@ class SharedMcpBackend:
             self._waiting_init_clients = [pair for pair in self._waiting_init_clients if pair[0] != client_id]
 
     def _write_backend(self, msg: dict) -> bool:
+        # The routing lock protects only registration and queue order. The
+        # process-specific writer owns stdin, including the final close.
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None or self._proc.stdin is None:
+            if not self._outbox or not self._outbox.offer(msg):
                 return False
-            raw = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+            self._last_activity_ts = time.time()
+            return True
+
+    def _stdin_loop(self, proc, outbox):
+        try:
+            while (raw := outbox.take()) is not None:
+                proc.stdin.write(raw)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            self.shutdown(expected=proc)
+        finally:
             try:
-                self._proc.stdin.write(raw)
-                self._proc.stdin.flush()
-                self._last_activity_ts = time.time()
-                return True
+                proc.stdin.close()
             except OSError:
-                return False
+                pass
 
     def handle_client_message(self, client: _ClientSession, msg: dict) -> None:
         with self._lock:
-            if self._clients.get(client.client_id) is not client:
+            if not isinstance(msg, dict) or self._clients.get(client.client_id) is not client:
                 return
             self._route_client_message(client, msg)
+
+    def _remap_request(self, client, msg, mux_id):
+        forwarded = {**msg, "id": mux_id}
+        params = msg.get("params")
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if isinstance(meta, dict) and "progressToken" in meta:
+            self._progress[mux_id] = (client.client_id, meta["progressToken"])
+            forwarded["params"] = {**params, "_meta": {**meta, "progressToken": mux_id}}
+        return forwarded
 
     def _route_client_message(self, client: _ClientSession, msg: dict) -> None:
         self._last_activity_ts = time.time()
@@ -323,11 +420,11 @@ class SharedMcpBackend:
             self._init_in_flight = True
             mux_id = next(self._id_counter)
             self._pending[mux_id] = (client.client_id, orig_id, True)
-            fwd = dict(msg)
-            fwd["id"] = mux_id
+            fwd = self._remap_request(client, msg, mux_id)
             ok = self._write_backend(fwd)
             if not ok:
                 self._pending.pop(mux_id, None)
+                self._progress.pop(mux_id, None)
                 self._init_in_flight = False
                 self._fail_request(client, orig_id, "Backend MCP process is unavailable")
             return
@@ -345,11 +442,11 @@ class SharedMcpBackend:
             orig_id = msg["id"]
             mux_id = next(self._id_counter)
             self._pending[mux_id] = (client.client_id, orig_id, False)
-            fwd = dict(msg)
-            fwd["id"] = mux_id
+            fwd = self._remap_request(client, msg, mux_id)
             ok = self._write_backend(fwd)
             if not ok:
                 self._pending.pop(mux_id, None)
+                self._progress.pop(mux_id, None)
                 self._fail_request(client, orig_id, "Failed to write to backend MCP process")
             return
 
@@ -363,6 +460,7 @@ class SharedMcpBackend:
             matches = [mid for mid, (cid, oid, init) in self._pending.items()
                        if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
             if len(matches) == 1:
+                self._progress.pop(matches[0], None)
                 self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
             return
 
@@ -423,19 +521,21 @@ class SharedMcpBackend:
             self._handle_backend_exit(proc)
 
     def _dispatch_backend_message(self, msg: dict, *, source=None) -> None:
+        if not isinstance(msg, dict):
+            return
         self._last_activity_ts = time.time()
         has_id = "id" in msg and msg["id"] is not None
         is_response = has_id and ("result" in msg or "error" in msg)
 
         if is_response:
-            try:
-                mux_id = int(msg["id"])
-            except (TypeError, ValueError):
-                mux_id = -1
+            if type(msg["id"]) is not int or "method" in msg or ("result" in msg and "error" in msg):
+                return
+            mux_id = msg["id"]
             with self._lock:
                 if source is not None and source is not self._proc:
                     return
                 route = self._pending.pop(mux_id, None)
+                self._progress.pop(mux_id, None)
                 if route is None:
                     return
                 cid, orig_id, is_init = route
@@ -470,6 +570,15 @@ class SharedMcpBackend:
             if has_id:
                 if type(msg["id"]) in (int, str) and isinstance(msg.get("method"), str):
                     self._route_callback(msg)
+                return
+            if msg.get("method") == "notifications/progress":
+                params = msg.get("params")
+                token = params.get("progressToken") if isinstance(params, dict) else None
+                route = self._progress.get(token) if type(token) is int else None
+                if route:
+                    client = self._clients.get(route[0])
+                    if client:
+                        client.send_json({**msg, "params": {**params, "progressToken": route[1]}})
                 return
             if msg.get("method") == "notifications/cancelled":
                 params = msg.get("params")
@@ -531,6 +640,9 @@ class SharedMcpBackend:
                 return
             proc = self._proc
             self._proc = None
+            if self._outbox:
+                self._outbox.close()
+                self._outbox = None
             self._cached_init_result = None
             self._init_in_flight = False
             self._initialized_notified = False
@@ -538,18 +650,12 @@ class SharedMcpBackend:
             self._clients.clear()
             self._pending.clear()
             self._callbacks.clear()
+            self._progress.clear()
             self._waiting_init_clients.clear()
         for client in clients:
             client.close()
         if proc is not None:
-            try:
-                proc.stop_tree()
-            finally:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
+            proc.stop_tree()
 
     def status_dict(self) -> dict:
         with self._lock:
@@ -593,11 +699,15 @@ class McpMuxDaemon:
         with self._lock:
             if self._stop_event.is_set():
                 return None
-            if server_name in self._backends:
-                return self._backends[server_name]
-            reg = load_registry(self.state_dir)
-            spec = reg.get(server_name)
-            if not spec:
+            spec = load_registry(self.state_dir).get(server_name)
+            existing = self._backends.get(server_name)
+            if existing is not None:
+                if existing.spec == spec:
+                    return existing
+                if not existing.retire_if_idle():
+                    return None
+                del self._backends[server_name]
+            if not isinstance(spec, dict) or not spec.get("command"):
                 return None
             backend = SharedMcpBackend(server_name, spec, idle_timeout_sec=self.idle_timeout_sec)
             self._backends[server_name] = backend
@@ -758,14 +868,14 @@ class McpMuxDaemon:
                 server_name = str(hello.get("server") or "")
                 backend = self._get_or_create_backend(server_name)
                 if backend is None:
-                    conn.sendall((json.dumps({"ok": False, "error": f"Unknown server: {server_name}"}) + "\n").encode("utf-8"))
+                    conn.sendall((json.dumps({"ok": False, "error": "Server absent or previous configuration still in use"}) + "\n").encode("utf-8"))
                     conn.close()
                     return
                 conn.settimeout(None)
                 client_id = next(self._client_id_counter)
                 session = _ClientSession(client_id, conn)
                 try:
-                    backend.attach_client(session)
+                    backend.attach_client(session, ack={"ok": True, "client_id": client_id, "server": server_name})
                     if self._stop_event.is_set():
                         backend.shutdown()
                         return
@@ -774,7 +884,6 @@ class McpMuxDaemon:
                     session.close()
                     return
 
-                session.send_json({"ok": True, "client_id": client_id, "server": server_name})
                 try:
                     while not self._stop_event.is_set():
                         raw_line = rfile.readline()

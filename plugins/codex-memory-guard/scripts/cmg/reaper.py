@@ -21,7 +21,7 @@ class ReapDecision:
     age_seconds: float
     private_ws_mb: float
     working_set_mb: float
-    commit_mb: float
+    commit_mb: Optional[float]
     stopped_count: int = 0
     failed_count: int = 0
 
@@ -34,9 +34,10 @@ class ReapDecision:
             "action": self.action,
             "reason": self.reason,
             "age_seconds": round(self.age_seconds, 1),
-            "private_ws_mb": self.private_ws_mb,
-            "working_set_mb": self.working_set_mb,
-            "commit_mb": self.commit_mb,
+            **({"rss_mb": self.working_set_mb} if self.commit_mb is None else {
+                "private_ws_mb": self.private_ws_mb, "working_set_mb": self.working_set_mb,
+                "commit_mb": self.commit_mb,
+            }),
             "stopped_count": self.stopped_count,
             "failed_count": self.failed_count,
         }
@@ -48,6 +49,7 @@ class ReapResult:
     keep_latest: int
     min_age_sec: float
     decisions: List[ReapDecision] = field(default_factory=list)
+    posix_metrics: bool = False
 
     @property
     def target_decisions(self) -> List[ReapDecision]:
@@ -58,7 +60,9 @@ class ReapResult:
         return round(sum(d.private_ws_mb for d in self.target_decisions), 1)
 
     @property
-    def estimated_freed_commit_mb(self) -> float:
+    def estimated_freed_commit_mb(self) -> Optional[float]:
+        if self.posix_metrics or any(d.commit_mb is None for d in self.target_decisions):
+            return None
         return round(sum(d.commit_mb for d in self.target_decisions), 1)
 
     @property
@@ -79,8 +83,10 @@ class ReapResult:
                 "waves_reapable": len(self.target_decisions),
                 "processes_targeted": self.total_processes_targeted,
                 "processes_stopped": self.total_processes_stopped,
-                "estimated_freed_private_ws_mb": self.estimated_freed_private_ws_mb,
-                "estimated_freed_commit_mb": self.estimated_freed_commit_mb,
+                **({"targeted_rss_mb": self.estimated_freed_private_ws_mb} if self.posix_metrics else {
+                    "estimated_freed_private_ws_mb": self.estimated_freed_private_ws_mb,
+                    "estimated_freed_commit_mb": self.estimated_freed_commit_mb,
+                }),
             },
             "decisions": [d.to_dict() for d in self.decisions],
         }
@@ -254,4 +260,5 @@ def plan_and_reap(
         keep_latest=keep_latest,
         min_age_sec=min_age_sec,
         decisions=decisions,
+        posix_metrics=report.system.posix_metrics,
     )

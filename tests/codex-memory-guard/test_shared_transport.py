@@ -1,0 +1,311 @@
+"""Transport and launcher regressions using only disposable local backends."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+REPO = Path(__file__).resolve().parents[2]
+ROOT = REPO / "plugins" / "codex-memory-guard"
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from cmg import mux
+
+
+def server(code, *args):
+    return {"command": sys.executable, "args": ["-I", "-u", "-c", code, *map(str, args)]}
+
+
+def wait_file(path, seconds=12):
+    end = time.monotonic() + seconds
+    while not path.is_file() and time.monotonic() < end:
+        time.sleep(.02)
+    if not path.is_file():
+        raise AssertionError("Fixture did not reach the expected pipe state")
+
+
+class SharedTransportTests(unittest.TestCase):
+    def test_full_duplex_backpressure_cannot_lock_out_the_reader(self):
+        code = (
+            "import sys,json,time,pathlib\n"
+            "ready,go=map(pathlib.Path,sys.argv[1:])\n"
+            "first=json.loads(sys.stdin.readline())\n"
+            "ready.touch()\n"
+            "while not go.is_file():time.sleep(.01)\n"
+            "print(json.dumps({'method':'notifications/message','params':{}}))\n"
+            "print(json.dumps({'id':first['id'],'result':{'data':'x'*1048576}}))\n"
+            "second=json.loads(sys.stdin.readline())\n"
+            "print(json.dumps({'id':second['id'],'result':{'count':len(second['params']['input'])}}))\n"
+            "sys.stdin.read()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ready, go = Path(tmp) / "ready", Path(tmp) / "go"
+            b = mux.SharedMcpBackend("pipes", server(code, ready, go))
+            one, two = Mock(client_id=1), Mock(client_id=2)
+            received = threading.Event()
+            two.send_json.side_effect = lambda m: (received.set() if "result" in m else None) or True
+            b.attach_client(one)
+            b.attach_client(two)
+            request = {"method": "tools/call", "id": 1, "params": {"input": "x" * 1048576}}
+            sender = threading.Thread(target=b.handle_client_message, args=(two, request), daemon=True)
+            try:
+                b.handle_client_message(one, {"method": "tools/call", "id": 1})
+                wait_file(ready)
+                sender.start()
+                sender.join(1)
+                go.touch()
+                self.assertTrue(received.wait(8), "full stdin and stdout blocked both directions")
+                sender.join(2)
+                self.assertFalse(sender.is_alive())
+                self.assertEqual(len(one.send_json.call_args.args[0]["result"]["data"]), 1048576)
+                self.assertEqual(two.send_json.call_args.args[0], {"id": 1, "result": {"count": 1048576}})
+            finally:
+                go.touch()
+                if sender.is_alive() and b._proc is not None:
+                    b._proc.stop_tree()
+                    sender.join(3)
+                b.shutdown()
+
+    def test_shutdown_is_bounded_when_backend_never_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = Path(tmp) / "wait"
+            gate.touch()
+            code = "import pathlib,sys,time\nwhile pathlib.Path(sys.argv[1]).exists():time.sleep(.02)\n"
+            b = mux.SharedMcpBackend("busy", server(code, gate))
+            client = Mock(client_id=1)
+            b.attach_client(client)
+            block = {"method": "tools/call", "id": 1, "params": {"data": "x" * 1048576}}
+            sender = threading.Thread(target=b.handle_client_message, args=(client, block), daemon=True)
+            stop = threading.Thread(target=b.shutdown, daemon=True)
+            try:
+                sender.start()
+                time.sleep(.15)
+                stop.start()
+                stop.join(4)
+                self.assertFalse(stop.is_alive())
+                self.assertFalse(sender.is_alive())
+            finally:
+                gate.unlink(missing_ok=True)
+                sender.join(4)
+                stop.join(4)
+                b.shutdown()
+
+    def test_progress_is_forgotten_on_cancellation_disconnect_error_and_failure(self):
+        for terminal in ("cancel", "detach", "error", "failed", "restart"):
+            with self.subTest(terminal=terminal):
+                b = mux.SharedMcpBackend("fixture", {})
+                b.ensure_started = Mock()
+                b._write_backend = Mock(return_value=terminal != "failed")
+                a, other = Mock(client_id=1), Mock(client_id=2)
+                b.attach_client(a)
+                b.attach_client(other)
+                msg = {"id": "call", "method": "tools/call",
+                       "params": {"_meta": {"progressToken": "original", "trace": "keep"}}}
+                b.handle_client_message(a, msg)
+                forwarded = b._write_backend.call_args.args[0]
+                token = forwarded["params"]["_meta"]["progressToken"]
+                self.assertEqual(msg["params"]["_meta"]["progressToken"], "original")
+                self.assertEqual(forwarded["params"]["_meta"]["trace"], "keep")
+                self.assertNotEqual(token, "original")
+                if terminal == "cancel":
+                    b.handle_client_message(a, {"method": "notifications/cancelled",
+                                                "params": {"requestId": "call"}})
+                elif terminal == "detach":
+                    b.detach_client(1)
+                elif terminal == "error":
+                    b._dispatch_backend_message({"id": forwarded["id"], "error": {"code": -1}})
+                elif terminal == "restart":
+                    b.shutdown()
+                    b.attach_client(a)
+                a.send_json.reset_mock()
+                for late in (token, str(token), True, None, []):
+                    b._dispatch_backend_message({"method": "notifications/progress",
+                                                 "params": {"progressToken": late, "progress": 1}})
+                a.send_json.assert_not_called()
+                other.send_json.assert_not_called()
+
+    def test_stalled_peer_has_a_bounded_queue_and_no_cross_client_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = Path(tmp) / "stall"
+            gate.touch()
+            spec = server("from pathlib import Path\nimport sys,time\n"
+                          "while Path(sys.argv[1]).is_file():time.sleep(.02)\n", gate)
+            b = mux.SharedMcpBackend("slow", spec)
+            client = Mock(client_id=1)
+            b.attach_client(client)
+            try:
+                payload = "x" * (1024 ** 2)
+                for index in range(14):
+                    b.handle_client_message(client, {"id": index, "method": "tools/call",
+                                                    "params": {"input": payload}})
+                failed = [call.args[0]["id"] for call in client.send_json.call_args_list
+                          if "error" in call.args[0]]
+                self.assertTrue(failed)
+                self.assertTrue(set(failed).isdisjoint({row[1] for row in b._pending.values()}))
+                self.assertEqual(len(failed) + len(b._pending), 14)
+            finally:
+                gate.unlink(missing_ok=True)
+                b.shutdown()
+
+    def test_wrong_response_type_cannot_steal_progress_or_results(self):
+        b = mux.SharedMcpBackend("fixture", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        sender = Mock(client_id=1)
+        b.attach_client(sender)
+        b.handle_client_message(sender, {"method": "tools/call", "id": "own",
+                                         "params": {"_meta": {"progressToken": 0}}})
+        assigned = b._write_backend.call_args.args[0]["id"]
+        for wrong in (str(assigned), True, assigned + .1):
+            b._dispatch_backend_message({"id": wrong, "result": {"bad": True}})
+        sender.send_json.assert_not_called()
+        b._dispatch_backend_message({"method": "notifications/progress",
+                                     "params": {"progressToken": assigned, "progress": 2}})
+        self.assertEqual(sender.send_json.call_args.args[0]["params"]["progressToken"], 0)
+        b._dispatch_backend_message({"id": assigned, "result": {}})
+        self.assertEqual(sender.send_json.call_args.args[0]["id"], "own")
+
+    def test_equal_progress_tokens_stay_private_over_real_stdio(self):
+        code = (
+            "import json,sys\n"
+            "calls=[json.loads(sys.stdin.readline()) for _ in range(2)]\n"
+            "for req in reversed(calls):\n"
+            " token=req['params']['_meta']['progressToken']\n"
+            " data={'progressToken':token,'progress':1,'message':req['params']['tag']}\n"
+            " note={'method':'notifications/progress','params':data}\n"
+            " print(json.dumps(note))\n"
+            " print(json.dumps({'id':req['id'],'result':{}}))\n"
+            " print(json.dumps(note))\n"
+            "print(json.dumps({'method':'notifications/tools/list_changed'}))\n"
+            "sys.stdin.read()\n"
+        )
+        clients = [Mock(client_id=1), Mock(client_id=2)]
+        done = threading.Event()
+        seen = [[], []]
+        b = mux.SharedMcpBackend("demo", server(code))
+        def deliver(index, msg):
+            seen[index].append(msg)
+            if index == 1 and msg.get("method") == "notifications/tools/list_changed":
+                done.set()
+            return True
+        try:
+            for i, client in enumerate(clients):
+                client.send_json.side_effect = lambda msg, index=i: deliver(index, msg)
+                b.attach_client(client)
+                b.handle_client_message(client, {"method": "tools/call", "id": 2,
+                                        "params": {"tag": str(i), "_meta": {"progressToken": 7}}})
+            self.assertTrue(done.wait(12))
+            for i, delivered in enumerate(seen):
+                notes = [m["params"] for m in delivered if m.get("method") == "notifications/progress"]
+                self.assertEqual(notes, [{"progressToken": 7, "progress": 1, "message": str(i)}])
+                self.assertEqual([m["id"] for m in delivered if "result" in m], [2])
+        finally:
+            b.shutdown()
+
+
+class LauncherSelectionTests(unittest.TestCase):
+    def test_effective_server_path_overrides_daemon_path_even_for_relative_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            daemon, custom = base / "daemon", base / "server"
+            daemon.mkdir()
+            custom.mkdir()
+            name = "example" + (".exe" if os.name == "nt" else "")
+            for folder in (daemon, custom):
+                script = folder / name
+                script.write_bytes(b"fixture")
+                script.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(daemon)}):
+                for directory in (str(custom), "server"):
+                    spec = {"command": name, "args": ["test"], "cwd": str(base),
+                            "env": {"PATH": directory}}
+                    argv, _, _ = mux.SharedMcpBackend("demo", spec)._build_launch_command()
+                    self.assertEqual(Path(argv[0]), custom / name)
+                    self.assertEqual(argv[1:], ["test"])
+
+    def test_custom_npx_environment_keeps_its_launcher_for_doctor_and_mux(self):
+        from cmg.doctor import run_doctor
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            custom = base / "bin"
+            custom.mkdir()
+            name = "npx.cmd" if os.name == "nt" else "npx"
+            exe = custom / name
+            exe.write_bytes(b"fixture")
+            exe.chmod(0o755)
+            cfg = base / "config.toml"
+            cfg.write_text('[mcp_servers.foo]\ncommand = ' + json.dumps(name) +
+                           '\nargs = ["my-mcp"]\n[mcp_servers.foo.env]\nPATH = ' +
+                           json.dumps(str(custom)) + '\n', encoding="utf8")
+            before = cfg.read_bytes()
+            spec = load_config(cfg)["mcp_servers"]["foo"]
+            with patch("cmg.mux.resolve_npm_bin_entrypoint", return_value=base / "wrong.js"), \
+                    patch("cmg.doctor.resolve_npm_bin_entrypoint", return_value=base / "wrong.js"), \
+                    patch("cmg.doctor.install_npm_package_globally") as install:
+                args, _, _ = mux.SharedMcpBackend("foo", spec)._build_launch_command()
+                self.assertEqual(args, [str(exe), "my-mcp"])
+                self.assertFalse(run_doctor(cfg, fix_npx=True, install_global=True,
+                                            search_roots=[], node_exe="node").applied_fixes)
+                install.assert_not_called()
+            self.assertEqual(before, cfg.read_bytes())
+
+    def test_idle_backend_reloads_registry_and_stale_references_cannot_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            daemon = mux.McpMuxDaemon(state, idle_timeout_sec=0)
+            code = ("import sys,json\nfor line in sys.stdin:\n"
+                    " print(json.dumps({'id':json.loads(line)['id'],'result':{'v':sys.argv[1]}}))\n")
+
+            def request(version, ix):
+                mux.save_registry({"demo": server(code, version)}, state)
+                b = daemon._get_or_create_backend("demo")
+                done = threading.Event()
+                client = Mock(client_id=ix)
+                client.send_json.side_effect = lambda _: done.set() or True
+                b.attach_client(client)
+                b.handle_client_message(client, {"method": "initialize", "id": 1})
+                self.assertTrue(done.wait(10))
+                self.assertEqual(client.send_json.call_args.args[0]["result"]["v"], version)
+                b.detach_client(ix)
+                return b
+
+            daemon.start()
+            try:
+                old = request("v1", 1)
+                self.assertTrue(old.maybe_reap_idle())
+                current = request("v2", 2)
+                self.assertIsNot(old, current)
+                with self.assertRaises(RuntimeError):
+                    old.attach_client(Mock(client_id=3))
+                mux.save_registry({}, state)
+                self.assertIsNone(daemon._get_or_create_backend("demo"))
+                self.assertFalse(current.status_dict()["running"])
+            finally:
+                daemon.stop()
+
+    def test_changed_spec_refuses_new_attachments_until_old_client_leaves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            daemon = mux.McpMuxDaemon(state)
+            daemon.start()
+            try:
+                mux.save_registry({"demo": server("import sys;sys.stdin.read()", "v1")}, state)
+                b = daemon._get_or_create_backend("demo")
+                b.attach_client(Mock(client_id=1))
+                pid = b.status_dict()["pid"]
+                mux.save_registry({"demo": server("import sys;sys.stdin.read()", "v2")}, state)
+                self.assertIsNone(daemon._get_or_create_backend("demo"))
+                self.assertEqual(b.status_dict()["pid"], pid)
+                b.detach_client(1)
+                new = daemon._get_or_create_backend("demo")
+                self.assertEqual(new.spec["args"][-1], "v2")
+                self.assertFalse(b.status_dict()["running"])
+            finally:
+                daemon.stop()

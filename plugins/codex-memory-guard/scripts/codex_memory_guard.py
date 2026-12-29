@@ -97,10 +97,13 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if args.share:
         tree = data["codex_tree"]
         servers = data["mcp_summary"]
+        tree_fields = (("process_count", "rss_gb", "virtual_size_gb") if sys_info.posix_metrics else
+                       ("process_count", "private_ws_gb", "working_set_gb", "commit_gb"))
+        duplicate_key = "duplicate_rss_mb" if sys_info.posix_metrics else "duplicate_private_ws_mb"
         _print_json({
             "version": __version__,
-            "codex_tree": {key: tree[key] for key in ("process_count", "private_ws_gb", "working_set_gb", "commit_gb")},
-            "mcp_summary": {key: servers[key] for key in ("total_waves", "unique_servers", "duplicate_waves", "duplicate_private_ws_mb")},
+            "codex_tree": {key: tree[key] for key in tree_fields},
+            "mcp_summary": {key: servers[key] for key in ("total_waves", "unique_servers", "duplicate_waves", duplicate_key)},
         })
         return 0
     if args.json:
@@ -112,41 +115,55 @@ def cmd_audit(args: argparse.Namespace) -> int:
     fe = data["frontend"]
     ms = data["mcp_summary"]
 
+    posix = sys_info.posix_metrics
+    resident, label = ("rss_mb", "RSS") if posix else ("private_ws_mb", "PrivWS")
+
+    def memory_line(row):
+        if posix:
+            return f"RSS={row['rss_mb']:>7.1f} MiB  Virtual={row['virtual_size_mb']:>7.1f} MiB"
+        return f"PrivWS={row['private_ws_mb']:>7.1f} MB  Commit={row['commit_mb']:>7.1f} MB"
+
     print(f"=== Codex Memory Guard v{__version__} - Audit ===")
+    commit = (f" | Commit: {s['committed_gb']} / {s['commit_limit_gb']} GiB"
+              if "committed_gb" in s else "")
     print(
-        f"System RAM : {s['used_gb']} / {s['total_gb']} GB ({s['used_percent']}%) | "
-        f"Available: {s['available_gb']} GB | Commit: {s['committed_gb']} / {s['commit_limit_gb']} GB | "
-        f"Uptime: {s['uptime_hours']}h"
+        f"System RAM : {s['used_gb']} / {s['total_gb']} GiB ({s['used_percent']}%) | "
+        f"Available: {s['available_gb']} GiB{commit} | Uptime: {s['uptime_hours']}h"
     )
-    print(
-        f"Codex Tree : {ct['process_count']} procs | Private WS: {ct['private_ws_gb']} GB | "
-        f"Working Set: {ct['working_set_gb']} GB | Commit: {ct['commit_gb']} GB | "
-        f"Handles: {ct['handles']} | Threads: {ct['threads']}"
-    )
+    if posix:
+        print(f"Codex Tree : {ct['process_count']} procs | RSS: {ct['rss_gb']} GiB | "
+              f"Virtual size: {ct['virtual_size_gb']} GiB")
+    else:
+        print(
+            f"Codex Tree : {ct['process_count']} procs | Private WS: {ct['private_ws_gb']} GB | "
+            f"Working Set: {ct['working_set_gb']} GB | Commit: {ct['commit_gb']} GB | "
+            f"Handles: {ct['handles']} | Threads: {ct['threads']}"
+        )
     print("")
     print("Breakdown by process name:")
     for item in ct["by_process_name"][:12]:
         print(
             f"  {item['name']:<28} x{item['count']:<3}  "
-            f"PrivWS={item['private_ws_mb']:>7.1f} MB  WS={item['working_set_mb']:>7.1f} MB  Commit={item['commit_mb']:>7.1f} MB"
+            f"{memory_line(item)}" + ("" if posix else f"  WS={item['working_set_mb']:>7.1f} MB")
         )
 
     if fe["top_renderers"]:
         print("")
         print(f"Top Electron Renderers ({fe['renderer_count']} total):")
         for r in fe["top_renderers"]:
-            print(f"  PID={r['pid']:<6} PrivWS={r['private_ws_mb']:>7.1f} MB  Commit={r['commit_mb']:>7.1f} MB  Since={_fmt_ts(r['creation_ts'])}")
+            print(f"  PID={r['pid']:<6} {memory_line(r)}  Since={_fmt_ts(r['creation_ts'])}")
 
     if data["app_servers"]:
         print("")
         print("Codex Backend (app-server / exec-server):")
         for srv in data["app_servers"]:
-            print(f"  PID={srv['pid']:<6} PrivWS={srv['private_ws_mb']:>7.1f} MB  Commit={srv['commit_mb']:>7.1f} MB  Since={_fmt_ts(srv['creation_ts'])}")
+            print(f"  PID={srv['pid']:<6} {memory_line(srv)}  Since={_fmt_ts(srv['creation_ts'])}")
 
     print("")
+    duplicate_key = "duplicate_rss_mb" if posix else "duplicate_private_ws_mb"
     print(
         f"MCP Waves  : {ms['total_waves']} wave(s) across {ms['unique_servers']} server(s) | "
-        f"Duplicates: {ms['duplicate_waves']} (~{ms['duplicate_private_ws_mb']} MB Private WS)"
+        f"Duplicates: {ms['duplicate_waves']} (~{ms[duplicate_key]} MiB {label})"
     )
     for key, waves in ms["groups"].items():
         npx_tag = " [npx]" if any(w["uses_npx_wrapper"] for w in waves) else ""
@@ -157,7 +174,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 badge = "LOCKED"
             print(
                 f"      [{badge}] root={w['root_pid']:<6} procs={w['process_count']:<2} "
-                f"PrivWS={w['private_ws_mb']:>6.1f} MB  Since={_fmt_ts(w['creation_ts'])}"
+                f"{label}={w[resident]:>6.1f} MiB  Since={_fmt_ts(w['creation_ts'])}"
             )
 
     if data["warnings"]:
@@ -195,14 +212,18 @@ def cmd_reap(args: argparse.Namespace) -> int:
         f"Waves inspected: {sm['waves_inspected']} | Reapable: {sm['waves_reapable']} | "
         f"Procs targeted: {sm['processes_targeted']} | Procs stopped: {sm['processes_stopped']}"
     )
-    print(
-        f"Estimated reclaim: ~{sm['estimated_freed_private_ws_mb']} MB Private WS / "
-        f"~{sm['estimated_freed_commit_mb']} MB Commit"
-    )
+    if sys_info.posix_metrics:
+        print(f"Selected RSS: {sm['targeted_rss_mb']} MiB. Preview only on this platform.")
+    else:
+        print(
+            f"Estimated reclaim: ~{sm['estimated_freed_private_ws_mb']} MB Private WS / "
+            f"~{sm['estimated_freed_commit_mb']} MB Commit"
+        )
+    metric, label = ("rss_mb", "RSS") if sys_info.posix_metrics else ("private_ws_mb", "PrivWS")
     for d in data["decisions"]:
         print(
             f"  [{d['action']:<15}] {d['mcp_key']:<22} root={d['root_pid']:<6} "
-            f"procs={d['process_count']:<2} PrivWS={d['private_ws_mb']:>6.1f} MB  ({d['reason']})"
+            f"procs={d['process_count']:<2} {label}={d[metric]:>6.1f} MiB  ({d['reason']})"
         )
     return 0
 

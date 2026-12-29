@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
-from .process_tree import ProcessInfo, SystemMemoryInfo, build_children_map, collect_subtree_postorder
+from .process_tree import ProcessInfo, SystemMemoryInfo, build_children_map, collect_subtree_postorder, memory_fields
 
 
 # Core Codex/system process names that must NEVER be reaped automatically.
@@ -66,12 +66,13 @@ class McpWave:
     pids: List[int]
     private_ws_bytes: int
     working_set_bytes: int
-    commit_bytes: int
+    commit_bytes: Optional[int]
     total_cpu_seconds: float
     handles: int
     uses_npx_wrapper: bool
     is_protected: bool = False
     protected_reason: str = ""
+    virtual_size_bytes: Optional[int] = None
 
     @property
     def private_ws_mb(self) -> float:
@@ -82,8 +83,8 @@ class McpWave:
         return round(self.working_set_bytes / (1024 * 1024), 1)
 
     @property
-    def commit_mb(self) -> float:
-        return round(self.commit_bytes / (1024 * 1024), 1)
+    def commit_mb(self) -> Optional[float]:
+        return None if self.commit_bytes is None else round(self.commit_bytes / (1024 * 1024), 1)
 
     def to_dict(self) -> dict:
         return {
@@ -94,9 +95,7 @@ class McpWave:
             "creation_ts": self.creation_ts,
             "process_count": len(self.pids),
             "pids": self.pids,
-            "private_ws_mb": self.private_ws_mb,
-            "working_set_mb": self.working_set_mb,
-            "commit_mb": self.commit_mb,
+            **memory_fields(self),
             "total_cpu_seconds": round(self.total_cpu_seconds, 2),
             "handles": self.handles,
             "uses_npx_wrapper": self.uses_npx_wrapper,
@@ -125,7 +124,9 @@ class CodexAuditReport:
         return sum(p.working_set_bytes for p in self.tree_processes)
 
     @property
-    def total_commit_bytes(self) -> int:
+    def total_commit_bytes(self) -> Optional[int]:
+        if self.system.posix_metrics or any(p.commit_bytes is None for p in self.tree_processes):
+            return None
         return sum(p.commit_bytes for p in self.tree_processes)
 
     @property
@@ -146,23 +147,27 @@ class CodexAuditReport:
 
     def to_dict(self) -> dict:
         gb = 1024 ** 3
+        posix = self.system.posix_metrics
+        resident = "rss_mb" if posix else "private_ws_mb"
         by_name: Dict[str, dict] = {}
         for p in self.tree_processes:
             entry = by_name.setdefault(
                 p.name,
-                {"name": p.name, "count": 0, "private_ws_bytes": 0, "working_set_bytes": 0, "commit_bytes": 0, "handles": 0},
+                {"name": p.name, "count": 0, "private_ws_bytes": 0, "working_set_bytes": 0, "size_bytes": 0, "handles": 0},
             )
             entry["count"] += 1
             entry["private_ws_bytes"] += p.private_ws_bytes
             entry["working_set_bytes"] += p.working_set_bytes
-            entry["commit_bytes"] += p.commit_bytes
+            entry["size_bytes"] += (p.virtual_size_bytes if posix else p.commit_bytes) or 0
             entry["handles"] += p.handles
 
         by_name_list = sorted(by_name.values(), key=lambda x: x["private_ws_bytes"], reverse=True)
         for e in by_name_list:
-            e["private_ws_mb"] = round(e.pop("private_ws_bytes") / (1024 * 1024), 1)
-            e["working_set_mb"] = round(e.pop("working_set_bytes") / (1024 * 1024), 1)
-            e["commit_mb"] = round(e.pop("commit_bytes") / (1024 * 1024), 1)
+            e[resident] = round(e.pop("private_ws_bytes") / 1024 ** 2, 1)
+            ws = e.pop("working_set_bytes")
+            if not posix:
+                e["working_set_mb"] = round(ws / 1024 ** 2, 1)
+            e["virtual_size_mb" if posix else "commit_mb"] = round(e.pop("size_bytes") / 1024 ** 2, 1)
 
         renderers = sorted(
             [p for p in self.frontend_processes if "--type=renderer" in p.command_line],
@@ -176,13 +181,18 @@ class CodexAuditReport:
             1,
         )
 
+        if posix:
+            totals = {"rss_gb": round(self.total_working_set_bytes / gb, 2),
+                      "virtual_size_gb": round(sum(p.virtual_size_bytes or 0 for p in self.tree_processes) / gb, 2)}
+        else:
+            totals = {"private_ws_gb": round(self.total_private_ws_bytes / gb, 2),
+                      "working_set_gb": round(self.total_working_set_bytes / gb, 2),
+                      "commit_gb": round(self.total_commit_bytes / gb, 2)}
         return {
             "system": self.system.to_dict(),
             "codex_tree": {
                 "process_count": len(self.tree_processes),
-                "private_ws_gb": round(self.total_private_ws_bytes / gb, 2),
-                "working_set_gb": round(self.total_working_set_bytes / gb, 2),
-                "commit_gb": round(self.total_commit_bytes / gb, 2),
+                **totals,
                 "handles": self.total_handles,
                 "threads": self.total_threads,
                 "by_process_name": by_name_list,
@@ -190,9 +200,9 @@ class CodexAuditReport:
             "frontend": {
                 "total_processes": len(self.frontend_processes),
                 "renderer_count": len(renderers),
-                "private_ws_mb": round(sum(p.private_ws_bytes for p in self.frontend_processes) / (1024 * 1024), 1),
+                resident: round(sum(p.private_ws_bytes for p in self.frontend_processes) / (1024 * 1024), 1),
                 "top_renderers": [
-                    {"pid": p.pid, "private_ws_mb": p.private_ws_mb, "commit_mb": p.commit_mb, "creation_ts": p.creation_ts}
+                    {"pid": p.pid, **memory_fields(p), "creation_ts": p.creation_ts}
                     for p in renderers[:5]
                 ],
             },
@@ -200,9 +210,7 @@ class CodexAuditReport:
                 {
                     "pid": p.pid,
                     "ppid": p.ppid,
-                    "private_ws_mb": p.private_ws_mb,
-                    "working_set_mb": p.working_set_mb,
-                    "commit_mb": p.commit_mb,
+                    **memory_fields(p),
                     "handles": p.handles,
                     "threads": p.threads,
                     "creation_ts": p.creation_ts,
@@ -213,7 +221,7 @@ class CodexAuditReport:
                 "total_waves": len(self.mcp_waves),
                 "unique_servers": len(grouped_waves),
                 "duplicate_waves": duplicate_wave_count,
-                "duplicate_private_ws_mb": duplicate_mcp_mb,
+                "duplicate_rss_mb" if posix else "duplicate_private_ws_mb": duplicate_mcp_mb,
                 "groups": {k: [w.to_dict() for w in ws] for k, ws in grouped_waves.items()},
             },
             "warnings": self.warnings,
@@ -458,7 +466,8 @@ def analyze_codex_tree(
                 pids=sub_pids,
                 private_ws_bytes=sum(sp.private_ws_bytes for sp in sub_procs),
                 working_set_bytes=sum(sp.working_set_bytes for sp in sub_procs),
-                commit_bytes=sum(sp.commit_bytes for sp in sub_procs),
+                commit_bytes=None if sys_info.posix_metrics else sum(sp.commit_bytes for sp in sub_procs),
+                virtual_size_bytes=sum(sp.virtual_size_bytes or 0 for sp in sub_procs) if sys_info.posix_metrics else None,
                 total_cpu_seconds=sum(sp.cpu_seconds for sp in sub_procs),
                 handles=sum(sp.handles for sp in sub_procs),
                 uses_npx_wrapper=uses_npx,
@@ -478,13 +487,14 @@ def analyze_codex_tree(
         mcp_waves=mcp_waves,
     )
 
+    metric = "RSS" if sys_info.posix_metrics else "Private WS"
     # Populate actionable warnings
     grouped = report.waves_by_key()
     dup_waves = sum(max(0, len(ws) - 1) for ws in grouped.values())
     if dup_waves > 0:
         dup_mb = round(sum(w.private_ws_bytes for ws in grouped.values() for w in ws[1:]) / (1024 * 1024), 1)
         report.warnings.append(
-            f"Detected {dup_waves} duplicate MCP wave(s) consuming ~{dup_mb} MB Private WS across {len(grouped)} MCP server type(s)."
+            f"Detected {dup_waves} duplicate MCP wave(s) consuming ~{dup_mb} MB {metric} across {len(grouped)} MCP server type(s)."
         )
 
     npx_waves = [w for w in mcp_waves if w.uses_npx_wrapper]
@@ -496,19 +506,19 @@ def analyze_codex_tree(
     for p in frontend_procs:
         if "--type=renderer" in p.command_line and p.private_ws_mb >= renderer_warn_mb:
             report.warnings.append(
-                f"Electron renderer PID {p.pid} is using {p.private_ws_mb} MB Private WS (threshold: {renderer_warn_mb} MB). Restart Codex when idle."
+                f"Electron renderer PID {p.pid} is using {p.private_ws_mb} MB {metric} (threshold: {renderer_warn_mb} MB). Restart Codex when idle."
             )
 
     for p in app_server_procs:
         if p.private_ws_mb >= app_server_warn_mb:
             report.warnings.append(
-                f"codex app-server PID {p.pid} is using {p.private_ws_mb} MB Private WS (threshold: {app_server_warn_mb} MB). Restart Codex when idle."
+                f"codex app-server PID {p.pid} is using {p.private_ws_mb} MB {metric} (threshold: {app_server_warn_mb} MB). Restart Codex when idle."
             )
 
     tree_mb = report.total_private_ws_bytes / (1024 * 1024)
     if tree_mb >= tree_warn_mb:
         report.warnings.append(
-            f"Total Codex process tree uses {round(tree_mb / 1024, 2)} GB Private WS ({len(tree_procs)} processes)."
+            f"Total Codex process tree uses {round(tree_mb / 1024, 2)} GB {metric} ({len(tree_procs)} processes)."
         )
 
     return report

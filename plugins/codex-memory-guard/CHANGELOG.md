@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.3.6 — 2026-12-29
+
+- Queue shared MCP writes independently so a full pipe cannot lock out responses or shutdown.
+- Keep progress specific to its originating request even when clients reuse the same token.
+- Respect a server's PATH and working directory. Reload an idle launcher's configuration after registration changes.
+- Report RSS and virtual size separately on Linux and macOS. POSIX JSON no longer labels address reservations as committed memory. Windows report fields are unchanged.
+
 ## 2.3.5 — 2026-12-29
 
 - Preserve following tables and multiline values during plugin removal and launcher updates. Validate the intended change before replacing the configuration.
