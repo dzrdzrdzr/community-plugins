@@ -596,6 +596,61 @@ class EnvironmentIsolationTests(unittest.TestCase):
             client.send_json.assert_not_called()
         self.assertFalse(backend._callbacks)
 
+    def test_only_final_subscription_waiter_cancels_upstream(self):
+        for departure in ("cancel", "disconnect"):
+            with self.subTest(departure=departure):
+                b = mux.SharedMcpBackend("resource", {})
+                b.ensure_started = Mock()
+                b._write_backend = Mock(return_value=True)
+                a, c = Mock(client_id=1), Mock(client_id=2)
+                b.attach_client(a)
+                b.attach_client(c)
+                sub = {"method": "resources/subscribe", "id": 97, "params": {"uri": "test://common"}}
+                cancel = {"method": "notifications/cancelled", "params": {"requestId": 97}}
+                b.handle_client_message(a, sub)
+                mid = b._write_backend.call_args.args[0]["id"]
+                b.handle_client_message(c, sub)
+                b.handle_client_message(a, cancel)
+                self.assertEqual(b._write_backend.call_count, 1)
+                if departure == "cancel":
+                    b.handle_client_message(c, cancel)
+                else:
+                    b.detach_client(2)
+                self.assertEqual(b._write_backend.call_count, 2)
+                last = b._write_backend.call_args.args[0]
+                self.assertEqual(last["method"], "notifications/cancelled")
+                self.assertEqual(last["params"]["requestId"], mid)
+                self.assertIn(mid, b._cancelled)
+                b._dispatch_backend_message({"id": mid, "error": {"code": -32800, "message": "Cancelled"}})
+                self.assertFalse(b._cancelled)
+                self.assertFalse(b._subscription_changes)
+                a.send_json.assert_not_called()
+                c.send_json.assert_not_called()
+                b.shutdown()
+
+    def test_unanswered_subscription_cancellation_requires_an_explicit_reconnect(self):
+        b = mux.SharedMcpBackend("resource", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        a, c = Mock(client_id=1), Mock(client_id=2)
+        for client in (a, c):
+            b.attach_client(client)
+            b.handle_client_message(client, {"method": "initialize", "id": 1})
+            if client is a:
+                init = b._write_backend.call_args.args[0]["id"]
+                b._dispatch_backend_message({"id": init, "result": {}})
+            client.reset_mock()
+        proc = b._proc = Mock()
+        b.handle_client_message(a, {"method": "resources/subscribe", "id": 9, "params": {"uri": "test://one"}})
+        b.handle_client_message(a, {"method": "notifications/cancelled", "params": {"requestId": 9}})
+        b.handle_client_message(c, {"method": "tools/call", "id": 7})
+        c.send_json.assert_called_once()
+        self.assertIn("reconnect", c.send_json.call_args.args[0]["error"]["message"].lower())
+        proc.stop_tree.assert_called_once_with()
+        a.close.assert_called_once()
+        c.close.assert_called_once()
+        self.assertFalse(b._subscription_changes)
+
     def test_cancelled_subscription_cannot_transfer_a_private_prompt(self):
         for departure in ("cancel", "disconnect"):
             for join in (False, True):

@@ -274,23 +274,28 @@ def write_config_safely(path: Path, new_text: str, create_backup: bool = True) -
     """Validate TOML, create timestamped backup, and atomically write config file."""
     _validate_toml(new_text)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # A dotfiles-managed config can be a relative link. Keep backups beside
+    # the requested config, and stage the replacement on the target volume.
+    target = path.resolve(strict=True) if path.is_symlink() else path
+    if target.exists() and not target.is_file():
+        raise ValueError("The configuration target must be a regular file.")
     backup_path: Optional[Path] = None
-    if create_backup and path.exists():
+    if create_backup and target.exists():
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         fd, backup_name = tempfile.mkstemp(prefix=f"{path.name}.cmg-backup-{ts}-", dir=path.parent)
         backup_path = Path(backup_name)
         try:
-            with os.fdopen(fd, "wb") as dest, path.open("rb") as source:
+            with os.fdopen(fd, "wb") as dest, target.open("rb") as source:
                 shutil.copyfileobj(source, dest)
         except Exception:
             backup_path.unlink(missing_ok=True)
             raise
 
-    fd, tmp_name = tempfile.mkstemp(prefix=".cmg-tmp-", dir=str(path.parent))
+    fd, tmp_name = tempfile.mkstemp(prefix=".cmg-tmp-", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(new_text)
-        os.replace(tmp_name, path)
+        os.replace(tmp_name, target)
     except Exception:
         try:
             os.unlink(tmp_name)

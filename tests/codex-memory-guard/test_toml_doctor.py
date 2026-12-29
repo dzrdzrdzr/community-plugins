@@ -71,6 +71,37 @@ class TestTomlDoctorAndInstaller(unittest.TestCase):
         self.assertNotIn("codex-memory-guard@personal", parse_toml(removed).get("plugins", {}))
         self.assertTrue(parse_toml(removed)["plugins"]["sample-plugin@personal"]["enabled"])
 
+    def test_linked_config_tracks_the_same_target_through_enable_and_disable(self):
+        from cmg.mux import mux_enable_servers, mux_disable_servers, load_registry
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "settings").mkdir()
+            (root / "profile").mkdir()
+            target = root / "settings" / "active.toml"
+            link = root / "profile" / "config.toml"
+            original = b'[mcp_servers.demo]\ncommand="node"\nargs=["original.js"]\n[safe]\nflag=true\n'
+            target.write_bytes(original)
+            try:
+                link.symlink_to(Path("..") / "settings" / "active.toml")
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows file symlink privilege unavailable")
+                raise
+            state = root / "data"
+            opts = dict(config_path=link, state_dir=state, apply=True)
+            mux_enable_servers(["demo"], ROOT / "scripts/codex_memory_guard.py", **opts)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), target)
+            self.assertIn("attach", parse_toml(target.read_text())["mcp_servers"]["demo"]["args"])
+            self.assertEqual(load_registry(state)["demo"]["config_path"], str(target))
+            self.assertEqual(mux_disable_servers(["demo"], **opts)["restored"], [{"server": "demo"}])
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), target)
+            self.assertEqual(parse_toml(target.read_text()), parse_toml(original.decode()))
+            self.assertEqual(load_registry(state), {})
+            self.assertEqual(len(list(link.parent.glob("config.toml.cmg-backup-*"))), 2)
+            self.assertFalse(list(target.parent.glob("*.cmg-backup-*")))
+
     def test_uninstall_with_a_live_mapping_keeps_all_files_until_disabled(self):
         from cmg.mux import mux_enable_servers, mux_disable_servers, registry_path
         for use_cache in (False, True):

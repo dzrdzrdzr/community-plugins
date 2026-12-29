@@ -429,8 +429,8 @@ class SharedMcpBackend:
         with self._lock:
             self._clients.pop(client_id, None)
             self._initializers.pop(client_id, None)
-            for change in self._subscription_changes.values():
-                change.forget(client_id)
+            for mid, change in list(self._subscription_changes.items()):
+                self._forget_subscription(mid, change, client_id)
             for uri, owners in list(self._subscriptions.items()):
                 owners.discard(client_id)
                 if not owners:
@@ -527,6 +527,22 @@ class SharedMcpBackend:
             return
         client.send_json({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
 
+    def _forget_subscription(self, mid, change, client_id, request_id=None):
+        if not change.waiters:
+            return  # Internal cleanup or a change already cancelled upstream.
+        change.forget(client_id, request_id)
+        if self._progress.get(mid, (None,))[0] == client_id:
+            self._progress.pop(mid, None)
+        if change.waiters:
+            return
+        # A server may never acknowledge cancellation. Until it does, keep
+        # the original ID for late replies and use the ordinary reset policy.
+        notice = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": mid}}
+        if self._write_backend(notice):
+            self._cancelled[mid] = client_id
+        elif self._proc is not None:
+            self.shutdown(expected=self._proc)
+
     def _release_subscription(self, uri):
         self._subscriptions.pop(uri, None)
         if not any(change.uri == uri for change in self._subscription_changes.values()):
@@ -535,6 +551,7 @@ class SharedMcpBackend:
 
     def _subscription_reply(self, mid, msg):
         change = self._subscription_changes.pop(mid)
+        self._cancelled.pop(mid, None)
         uri, adding, requests = change.uri, change.adding, change.waiters
         self._progress.pop(mid, None)
         if "result" in msg:
@@ -555,7 +572,8 @@ class SharedMcpBackend:
     def _restart_for_call(self, client, request):
         """Do not transfer an untagged prompt across uncertain cancellations."""
         init = self._initializers.get(client.client_id)
-        if self._pending or self._callbacks or self._subscription_changes or init is None:
+        active_changes = any(mid not in self._cancelled for mid in self._subscription_changes)
+        if self._pending or self._callbacks or active_changes or init is None:
             self._fail_request(client, request["id"], "Cannot isolate a cancelled call yet. Retry when idle.")
             return
 
@@ -664,10 +682,8 @@ class SharedMcpBackend:
             rid = params["requestId"]
             for mid, change in self._subscription_changes.items():
                 if (client.client_id, rid) in change.waiters:
-                    change.forget(client.client_id, rid)
-                    if self._progress.get(mid, (None,))[0] == client.client_id:
-                        self._progress.pop(mid, None)
-                    return  # Another client may still need the upstream reply.
+                    self._forget_subscription(mid, change, client.client_id, rid)
+                    return
             if self._deferred and self._deferred[0] == client.client_id:
                 unsent = self._deferred[1]
                 if unsent and type(unsent["id"]) is type(rid) and unsent["id"] == rid:
