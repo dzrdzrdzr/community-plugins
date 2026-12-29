@@ -155,7 +155,7 @@ def install_plugin(
 
     backup_path = ""
     if enable_in_config:
-        existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+        existing = cfg_path.read_bytes().decode("utf-8") if cfg_path.exists() else ""
         updated = upsert_section_keys(
             existing,
             ["plugins", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"],
@@ -196,6 +196,15 @@ def uninstall_plugin(
     if cache.is_dir():
         for child in cache.iterdir():
             _check_folder(child)
+    backup_path = ""
+    if cfg_path.exists():
+        text = cfg_path.read_bytes().decode("utf-8")
+        new_text = remove_section(text, ["plugins", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"])
+        if new_text != text:
+            bak = write_config_safely(cfg_path, new_text, create_backup=True)
+            if bak:
+                backup_path = str(bak)
+
     removed_paths = []
     for p in (local, cache):
         if p.exists():
@@ -203,15 +212,6 @@ def uninstall_plugin(
             removed_paths.append(str(p))
 
     marketplace_updated = _remove_from_marketplace(agents_dir / "marketplace.json", PLUGIN_NAME)
-
-    backup_path = ""
-    if cfg_path.exists():
-        text = cfg_path.read_text(encoding="utf-8")
-        new_text = remove_section(text, ["plugins", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"])
-        if new_text != text:
-            bak = write_config_safely(cfg_path, new_text, create_backup=True)
-            if bak:
-                backup_path = str(bak)
 
     return {
         "uninstalled": True,

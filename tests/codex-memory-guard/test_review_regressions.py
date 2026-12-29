@@ -30,6 +30,46 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(parse_toml(output), expected)
         self.assertIn("enabled = false\r\nstartup_timeout_sec = 90\r\n# preserved", output)
 
+    def test_only_javascript_bins_allow_direct_node_launch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nm = Path(tmp) / "node_modules"
+            pkg = nm / "demo-mcp"
+            pkg.mkdir(parents=True)
+            meta = pkg / "package.json"
+            cfg = Path(tmp) / "config.toml"
+            cases = [
+                ("worker.sh", b"#!/bin/sh\necho demo\n", False),
+                ("worker.js", b"#!/usr/bin/python3\nprint('example')\n", False),
+                ("worker", b"#!/usr/bin/env node --no-warnings\n", False),
+                ("worker", b"#!/usr/bin/env nodejs\n", False),
+                ("worker", b"#!/usr/bin/env node\nvoid 0\n", True),
+                ("worker.cjs", b"#!/usr/bin/node\nvoid 0\n", True),
+                ("worker.mjs", b"export default 42\n", True),
+                ("worker.exe", b"MZ\0example", False),
+                ("worker.js", b"\x7fELF\x02\x01\x00", False),
+                ("worker", b"echo demo", False),
+            ]
+            for name, code, supported in cases:
+                with self.subTest(name=name, prefix=code[:32]):
+                    entry = pkg / name
+                    entry.write_bytes(code)
+                    meta.write_text(json.dumps({"name": "demo-mcp", "bin": name}))
+                    cfg.write_text('[mcp_servers.demo]\ncommand = "npx"\nargs = ["demo-mcp","--stdio"]\n')
+                    before = cfg.read_bytes()
+                    spec = load_config(cfg)["mcp_servers"]["demo"]
+                    backend = mux.SharedMcpBackend("demo", spec)
+                    with patch("cmg.doctor._candidate_node_modules_roots", return_value=[nm]), \
+                            patch("cmg.mux.shutil.which", side_effect=lambda s: "node" if s.startswith("node") else s):
+                        command = backend._build_launch_command()[0]
+                    result = run_doctor(cfg, fix_npx=True, search_roots=[nm], node_exe="node")
+                    if supported:
+                        self.assertEqual(command, ["node", str(entry.resolve()), "--stdio"])
+                        self.assertEqual(len(result.applied_fixes), 1)
+                    else:
+                        self.assertEqual(command, ["npx", "demo-mcp", "--stdio"])
+                        self.assertEqual(result.applied_fixes, [])
+                        self.assertEqual(cfg.read_bytes(), before)
+
     def test_explicit_npx_executable_keeps_both_original_launchers(self):
         with tempfile.TemporaryDirectory() as tmp:
             nm = Path(tmp) / "node_modules"
@@ -98,6 +138,66 @@ class MuxLifecycleTests(unittest.TestCase):
         self.backend.attach_client(self.one)
         self.backend.attach_client(self.two)
 
+    def test_callback_has_one_owner_and_accepts_only_one_reply(self):
+        b = self.backend
+        b.handle_client_message(self.two, {"method": "tools/call", "id": "tool"})
+        request = {"jsonrpc": "2.0", "id": "server-id", "method": "elicitation/create",
+                   "params": {"message": "fixture"}}
+        b._dispatch_backend_message(request)
+        self.one.send_json.assert_not_called()
+        self.two.send_json.assert_called_once()
+        forwarded = self.two.send_json.call_args.args[0]
+        self.assertEqual(forwarded["method"], request["method"])
+        self.assertNotEqual(forwarded["id"], request["id"])
+        reply = {"jsonrpc": "2.0", "id": forwarded["id"], "result": {"action": "decline"}}
+        b._write_backend.reset_mock()
+        b.handle_client_message(self.one, reply)
+        b._write_backend.assert_not_called()
+        b.handle_client_message(self.two, reply)
+        b.handle_client_message(self.two, reply)
+        b._write_backend.assert_called_once_with({**reply, "id": "server-id"})
+
+    def test_ambiguous_request_never_reaches_either_chat(self):
+        b = self.backend
+        for c in (self.one, self.two):
+            b.handle_client_message(c, {"method": "tools/call", "id": 7})
+        b._write_backend.reset_mock()
+        b._dispatch_backend_message({"jsonrpc": "2.0", "method": "sampling/createMessage", "id": 0})
+        self.one.send_json.assert_not_called()
+        self.two.send_json.assert_not_called()
+        b._write_backend.assert_called_once()
+        err = b._write_backend.call_args.args[0]
+        self.assertEqual(err["id"], 0)
+        self.assertIn("error", err)
+        b._dispatch_backend_message({"method": "notifications/tools/list_changed"})
+        self.one.send_json.assert_called_once()
+        self.two.send_json.assert_called_once()
+
+    def test_disconnected_owner_cannot_transfer_a_callback_to_another_chat(self):
+        b = self.backend
+        b.handle_client_message(self.one, {"method": "tools/call", "id": 1})
+        b._dispatch_backend_message({"method": "roots/list", "id": 2})
+        b._write_backend.reset_mock()
+        b.detach_client(1)
+        b._write_backend.assert_called_once()
+        self.assertIn("error", b._write_backend.call_args.args[0])
+        b._dispatch_backend_message({"method": "elicitation/create", "id": 3})
+        self.two.send_json.assert_not_called()
+
+    def test_backend_cancellation_is_private_and_late_replies_are_ignored(self):
+        b = self.backend
+        b.handle_client_message(self.two, {"method": "tools/call", "id": 1})
+        b._dispatch_backend_message({"method": "roots/list", "id": 9})
+        rid = self.two.send_json.call_args.args[0]["id"]
+        b._dispatch_backend_message({"method": "notifications/cancelled",
+                                     "params": {"requestId": 9, "reason": "timeout"}})
+        self.one.send_json.assert_not_called()
+        self.assertEqual(self.two.send_json.call_args.args[0]["params"]["requestId"], rid)
+        b._write_backend.reset_mock()
+        b.handle_client_message(self.two, {"id": rid, "error": {"code": -1, "message": "late"}})
+        b.handle_client_message(self.two, {"id": 9, "result": {}})
+        b._write_backend.assert_not_called()
+
     def test_cancellation_is_scoped_to_sender_and_rewritten(self):
         for c in (self.one, self.two):
             self.backend.handle_client_message(c, {"method": "tools/call", "id": 2})
@@ -138,6 +238,147 @@ class MuxLifecycleTests(unittest.TestCase):
         self.assertFalse(b._init_in_flight)
         b.handle_client_message(self.two, {"id": 8, "method": "initialize"})
         self.assertEqual(2, b._write_backend.call_count)
+
+    def test_stopping_one_backend_leaves_an_independent_service_alive(self):
+        from contextlib import ExitStack
+        import socket
+
+        command = ("import json,os,sys\nfor line in sys.stdin:\n"
+                   " m=json.loads(line)\n"
+                   " print(json.dumps({'id':m['id'],'result':{'pid':os.getpid(),'ok':"
+                   "os.environ.get('CMG_ROUND_TRIP')==sys.argv[1]}}),flush=True)\n")
+        marker = "test with spaces \u03bb"
+        spec = {"command": sys.executable, "args": ["-I", "-c", command, marker],
+                "env": {"CMG_ROUND_TRIP": marker}}
+        with ExitStack() as cleanup:
+            def launch(name):
+                server = mux.SharedMcpBackend(name, spec)
+                local, peer = socket.socketpair()
+                cleanup.callback(local.close)
+                cleanup.callback(peer.close)
+                peer.settimeout(10)
+                reader = cleanup.enter_context(peer.makefile("rb"))
+                client = mux._ClientSession(1, local)
+                cleanup.callback(server.shutdown)
+                server.attach_client(client)
+
+                def check(method):
+                    server.handle_client_message(client, {"id": 1, "method": method})
+                    reply = json.loads(reader.readline())
+                    self.assertEqual(reply["result"], {"pid": server.status_dict()["pid"], "ok": True})
+
+                check("initialize")
+                return server, check
+
+            old, _ = launch("one")
+            other, check = launch("two")
+            pid = other.status_dict()["pid"]
+            self.assertNotEqual(old.status_dict()["pid"], pid)
+            old.shutdown()
+            self.assertFalse(old.status_dict()["running"])
+            self.assertEqual(other.status_dict()["pid"], pid)
+            check("ping")
+
+    def test_missing_backend_does_not_leave_a_running_session(self):
+        with tempfile.TemporaryDirectory() as td:
+            spec = {"command": str(Path(td) / "missing-launcher")}
+            backend = mux.SharedMcpBackend("missing", spec)
+            with self.assertRaises(OSError):
+                backend.attach_client(self.one)
+            self.assertFalse(backend.status_dict()["running"])
+            self.assertEqual(backend.status_dict()["attached_clients"], 0)
+            backend.shutdown()
+
+    def test_shutdown_closes_the_entire_owned_tree_with_inherited_stdout(self):
+        import socket
+        import threading
+        import time
+
+        # The wrapper never proxies stdout. A grandchild holds it open and
+        # deliberately ignores SIGTERM. A loopback port proves it really left.
+        worker = (
+            "import socket,signal,sys,time,pathlib\n"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+            "s=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
+            "ready=pathlib.Path(sys.argv[1]);ready.write_text(str(s.getsockname()[1]))\n"
+            "while ready.exists():time.sleep(.03)\n"
+        )
+        wrapper = (
+            "import sys,subprocess\n"
+            "p=subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2]],"
+            "stdin=subprocess.DEVNULL)\nsys.stdin.read()\np.wait()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ready = Path(td) / "ready"
+            backend = mux.SharedMcpBackend("fixture", {"command": sys.executable,
+                                          "args": ["-I", "-c", wrapper, worker, str(ready)]})
+            backend.ensure_started()
+            reader = backend._reader_thread
+            stop = threading.Thread(target=backend.shutdown, daemon=True)
+            try:
+                until = time.monotonic() + 10
+                while time.monotonic() < until:
+                    if ready.is_file() and ready.stat().st_size:
+                        break
+                    time.sleep(.03)
+                port = int(ready.read_text())
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    pass
+                stop.start()
+                stop.join(4)
+                self.assertFalse(stop.is_alive(), "shutdown waited on inherited stdout")
+                reader.join(2)
+                self.assertFalse(reader.is_alive())
+                with self.assertRaises(OSError):
+                    socket.create_connection(("127.0.0.1", port), timeout=.5).close()
+            finally:
+                ready.unlink(missing_ok=True)
+                if stop.ident is not None:
+                    stop.join(3)
+                backend.shutdown()
+
+    def test_real_server_callback_round_trip_uses_the_calling_chat(self):
+        import socket
+
+        server = (
+            "import json,sys\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line)\n"
+            " if m.get('method')=='tools/call':\n"
+            "  call=m['id'];out={'method':'elicitation/create','id':'confirm'}\n"
+            " elif m.get('id')=='confirm':out={'id':call,'result':m['result']}\n"
+            " else:out={'id':m['id'],'result':{}}\n"
+            " print(json.dumps(out),flush=True)\n"
+        )
+        backend = mux.SharedMcpBackend("demo", {"command": sys.executable, "args": ["-I", "-c", server]})
+        channels = []
+        try:
+            for i in (1, 2):
+                local, peer = socket.socketpair()
+                peer.settimeout(8)
+                client = mux._ClientSession(i, local)
+                reader = peer.makefile("rb")
+                channels.append((client, peer, reader))
+                backend.attach_client(client)
+                backend.handle_client_message(client, {"id": 1, "method": "initialize"})
+                self.assertEqual(json.loads(reader.readline())["id"], 1)
+            other, first_socket, _ = channels[0]
+            caller, _, answers = channels[1]
+            backend.handle_client_message(caller, {"id": 1, "method": "tools/call"})
+            prompt = json.loads(answers.readline())
+            self.assertEqual(prompt["method"], "elicitation/create")
+            backend.handle_client_message(other, {"id": prompt["id"], "result": {"value": "wrong"}})
+            backend.handle_client_message(caller, {"id": prompt["id"], "result": {"value": "right"}})
+            self.assertEqual(json.loads(answers.readline()), {"id": 1, "result": {"value": "right"}})
+            first_socket.settimeout(.15)
+            with self.assertRaises(socket.timeout):
+                first_socket.recv(1)
+        finally:
+            backend.shutdown()
+            for client, peer, reader in channels:
+                reader.close()
+                peer.close()
+                client.close()
 
     def test_closed_backend_cannot_forward_old_requests_to_a_new_process(self):
         backend = self.backend
@@ -230,6 +471,58 @@ class MuxLifecycleTests(unittest.TestCase):
             finally:
                 other.stdin.close()
                 other.wait(timeout=5)
+
+    def test_cleanup_retries_a_sharing_violation_while_it_owns_the_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            daemon = mux.McpMuxDaemon(state)
+            daemon.start()
+            path = mux.daemon_info_path(state)
+            unlink = Path.unlink
+            attempts = []
+
+            def transient(file, *args, **kwargs):
+                if file == path:
+                    attempts.append(1)
+                    if len(attempts) == 1:
+                        raise PermissionError("temporarily open")
+                return unlink(file, *args, **kwargs)
+
+            with patch.object(Path, "unlink", transient):
+                daemon.stop()
+            self.assertEqual(len(attempts), 2)
+            self.assertFalse(path.exists())
+
+    def test_a_failed_state_read_is_not_a_shutdown_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = mux.daemon_info_path(state)
+            info = {"host": "127.0.0.1", "token": "fixture", "port": 1}
+            mux._write_private_json(path, info)
+            with patch.object(mux, "_send_control_command", return_value={"ok": True}), \
+                    patch.object(mux, "load_daemon_info", side_effect=[info, None]), \
+                    patch.object(mux.time, "monotonic", side_effect=[0, 1, 7]), \
+                    patch.object(mux.time, "sleep"):
+                self.assertFalse(mux.mux_stop(state)["stopped"])
+            self.assertTrue(path.is_file())
+
+    def test_shutdown_acknowledgment_waits_for_the_daemon_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = mux.daemon_info_path(state)
+            info = {"host": "127.0.0.1", "token": "fixture", "port": 1}
+            mux._write_private_json(path, info)
+
+            def ack(*args, **kwargs):
+                path.unlink()
+                return {"ok": True}
+
+            with mux.try_lock(path.parent / "daemon.lock") as owned, \
+                    patch.object(mux, "_send_control_command", side_effect=ack), \
+                    patch.object(mux.time, "monotonic", side_effect=[0, 1, 7]), \
+                    patch.object(mux.time, "sleep"):
+                self.assertTrue(owned)
+                self.assertFalse(mux.mux_stop(state)["stopped"])
 
     def test_parallel_processes_discover_one_live_daemon(self):
         # Exercise real independent CLI bridges without user data or shared services.

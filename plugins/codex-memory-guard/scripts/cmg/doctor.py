@@ -140,6 +140,25 @@ def _candidate_node_modules_roots() -> List[Path]:
     return roots
 
 
+def _node_entrypoint(path: Path) -> bool:
+    """A bin may be a native executable or a script for a different interpreter."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    if not head or b"\x00" in head or head.startswith((b"MZ", b"\x7fELF")):
+        return False
+    head = head.removeprefix(b"\xef\xbb\xbf")
+    if head.startswith(b"#!"):
+        line, end, _ = head.partition(b"\n")
+        if not end and len(head) == 4096:
+            return False
+        # Interpreter flags and alternate runtimes require the original shim.
+        return bool(re.fullmatch(rb"#![ \t]*(?:/usr/bin/env[ \t]+node|/(?:usr/(?:local/)?)?bin/node)", line.rstrip()))
+    return path.suffix.lower() in {".js", ".cjs", ".mjs"}
+
+
 def resolve_npm_bin_entrypoint(
     pkg_spec: str,
     search_roots: Optional[List[Path]] = None,
@@ -182,7 +201,8 @@ def resolve_npm_bin_entrypoint(
 
         if isinstance(rel_entry, str) and rel_entry:
             entry_path = (pkg_dir / rel_entry).resolve()
-            if entry_path.is_relative_to(pkg_dir.resolve()) and entry_path.is_file():
+            if (entry_path.is_relative_to(pkg_dir.resolve()) and entry_path.is_file()
+                    and _node_entrypoint(entry_path)):
                 return entry_path
     return None
 
@@ -334,7 +354,7 @@ def run_doctor(
 
     # Apply surgical config.toml fixes if requested
     if fix_npx and pending_edits:
-        text = cfg_path.read_text(encoding="utf-8")
+        text = cfg_path.read_bytes().decode("utf-8")
         for srv_name, new_cmd, new_args in pending_edits:
             text = upsert_section_keys(text, ["mcp_servers", srv_name], {"command": new_cmd, "args": new_args})
             report.applied_fixes.append(f"Changed {srv_name} to launch Node directly.")

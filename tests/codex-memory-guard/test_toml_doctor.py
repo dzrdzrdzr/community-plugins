@@ -71,6 +71,74 @@ class TestTomlDoctorAndInstaller(unittest.TestCase):
         self.assertNotIn("codex-memory-guard@personal", parse_toml(removed).get("plugins", {}))
         self.assertTrue(parse_toml(removed)["plugins"]["sample-plugin@personal"]["enabled"])
 
+    def test_uninstall_preserves_following_array_tables(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            agents, codex = base / "agents", base / "codex"
+            install_plugin(ROOT, agents_plugins_dir=agents, codex_dir=codex)
+            cfg = codex / "config.toml"
+            tail = ('# Keep these skills\r\n[[skills.config]] # [first]\r\n'
+                    'path = "demo"\r\nenabled = false\r\n\r\n'
+                    '[[skills.config]]\r\npath = "second"\r\nenabled = true\r\n')
+            cfg.write_bytes(b'[plugins."codex-memory-guard@personal"]\r\nenabled = true\r\n\r\n'
+                            + tail.encode())
+            original = cfg.read_bytes()
+            result = uninstall_plugin(agents_plugins_dir=agents, codex_dir=codex)
+            self.assertEqual(parse_toml(cfg.read_text()), parse_toml(tail))
+            self.assertTrue(cfg.read_bytes().endswith(tail.encode()))
+            self.assertEqual(Path(result["config_backup"]).read_bytes(), original)
+
+    def test_array_table_cannot_receive_a_missing_server_key(self):
+        from cmg.mux import mux_enable_servers, mux_disable_servers
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "config.toml"
+            contents = ('[mcp_servers.example]\ncommand = "demo"\n\n'
+                        '[[skills.config]] # metadata\npath = "keep"\nenabled = false\n')
+            cfg.write_text(contents, encoding="utf8")
+            mux_enable_servers(["example"], script_path=ROOT / "scripts/codex_memory_guard.py",
+                               config_path=cfg, state_dir=base, apply=True)
+            result = parse_toml(cfg.read_text())
+            self.assertEqual(result["skills"], parse_toml(contents)["skills"])
+            self.assertIn("attach", result["mcp_servers"]["example"]["args"])
+            mux_disable_servers(["example"], config_path=cfg, state_dir=base, apply=True)
+            after = parse_toml(cfg.read_text())
+            self.assertEqual(after["skills"], parse_toml(contents)["skills"])
+            self.assertEqual(after["mcp_servers"]["example"]["command"], "demo")
+
+    def test_strings_and_nested_arrays_are_not_section_markers(self):
+        content = ('[mcp_servers.demo]\nnotes = """\n[[skills.config]]\n'
+                   'args = ["example text"]\n[another]\n"""\n'
+                   'items = [\n[1,2],\n[3,4]\n]\nargs = ["old"]\n'
+                   '[[tools."list[0]"]]\nname = "preserved"\n')
+        expected = parse_toml(content)
+        expected["mcp_servers"]["demo"]["args"] = ["new"]
+        output = upsert_section_keys(content, ["mcp_servers", "demo"], {"args": ["new"]})
+        self.assertEqual(parse_toml(output), expected)
+        self.assertEqual(parse_toml(remove_section(output, ["mcp_servers", "demo"])),
+                         {"tools": expected["tools"]})
+
+    def test_multiline_value_cannot_masquerade_as_a_real_plugin_section(self):
+        original = ('notes = """\n[plugins.demo]\nenabled = false\n"""\n'
+                    '[[skills.config]]\npath = "example"\n')
+        result = upsert_section_keys(original, ["plugins", "demo"], {"enabled": True})
+        self.assertEqual(parse_toml(result), {**parse_toml(original), "plugins": {"demo": {"enabled": True}}})
+        self.assertEqual(remove_section(original, ["plugins", "demo"]), original)
+
+    def test_invalid_config_aborts_before_removing_installed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            opts = dict(agents_plugins_dir=home / "agents", codex_dir=home / "profile")
+            bundle = install_plugin(ROOT, **opts)
+            cfg = Path(bundle["config_path"])
+            cfg.write_text('[plugins."codex-memory-guard@personal"]\nenabled = true\nargs = [\n')
+            before = cfg.read_bytes()
+            with self.assertRaises(ValueError):
+                uninstall_plugin(**opts)
+            self.assertEqual(cfg.read_bytes(), before)
+            for key in ("agents_plugin_dir", "codex_cache_dir"):
+                self.assertTrue((Path(bundle[key]) / ".codex-plugin/plugin.json").is_file())
+
     def test_doctor_resolves_and_fixes_npx_wrappers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)

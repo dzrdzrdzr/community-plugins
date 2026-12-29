@@ -1,4 +1,4 @@
-"""Non-destructive TOML reader and surgical section editor (stdlib-only, Py 3.9+)."""
+"""TOML reader and validated section editor (Python 3.11+ for editing)."""
 
 from __future__ import annotations
 
@@ -159,129 +159,110 @@ def format_section_header(section_path: List[str]) -> str:
     return "[" + ".".join(formatted) + "]"
 
 
-def _find_section_bounds(lines: List[str], section_path: List[str]) -> Optional[Tuple[int, int]]:
-    """Return (header_index, exclusive_end_index) for exact section_path, or None."""
-    target = list(section_path)
-    for idx, line in enumerate(lines):
-        m = SECTION_HEADER_RE.match(line)
-        if not m:
+def _section(lines: List[str], target: List[str]):
+    """Locate one ordinary table and its direct keys in an already validated document."""
+    start = stop = None
+    keys = {}
+    pos = 0
+    while pos < len(lines):
+        first = pos
+        line = lines[pos].lstrip()
+        pos += 1
+        if not line or line.startswith("#"):
             continue
-        if _split_section_path(m.group(1)) == target:
-            end = len(lines)
-            for j in range(idx + 1, len(lines)):
-                if SECTION_HEADER_RE.match(lines[j]):
-                    end = j
-                    break
-            return idx, end
-    return None
-
-
-def upsert_section_keys(
-    text: str,
-    section_path: List[str],
-    updates: Dict[str, Any],
-) -> str:
-    """Surgically update or insert keys in a single TOML section while preserving everything else."""
-    eol = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines()
-    bounds = _find_section_bounds(lines, section_path)
-
-    if bounds is None:
-        # Append new section cleanly
-        if lines and lines[-1].strip() != "":
-            lines.append("")
-        lines.append(format_section_header(section_path))
-        for k, v in updates.items():
-            lines.append(f"{k} = {format_toml_value(v)}")
-        out = eol.join(lines) + eol
-        _validate_toml(out)
-        return out
-
-    start, end = bounds
-    remaining = dict(updates)
-    new_section: List[str] = [lines[start]]
-    i = start + 1
-    while i < end:
-        line = lines[i]
-        m = KEY_VALUE_RE.match(line)
-        if m:
-            key = _strip_quotes(m.group(2))
-            if key in remaining:
-                val_raw = m.group(4).strip()
-                # Handle multi-line array values by skipping until matching ']'
-                if val_raw.startswith("[") and not _brackets_balanced(val_raw):
-                    j = i + 1
-                    acc = val_raw
-                    while j < end and not _brackets_balanced(acc):
-                        acc += "\n" + lines[j]
-                        j += 1
-                    if not _brackets_balanced(acc):
-                        raise ValueError("Unterminated array in the selected TOML section.")
-                    i = j - 1
-                indent = m.group(1)
-                new_section.append(f"{indent}{key} = {format_toml_value(remaining.pop(key))}")
-                i += 1
+        # Consume one complete statement. Apparent headers in strings and nested
+        # arrays are data. Only a complete assignment may end before a real table.
+        while True:
+            try:
+                statement = tomllib.loads("".join(lines[first:pos]))
+                break
+            except tomllib.TOMLDecodeError:
+                if pos == len(lines):
+                    raise
+                pos += 1
+                while pos < len(lines) and not any(x in lines[pos - 1] for x in ("]", "}", '"'*3, "'"*3)):
+                    pos += 1
+        if line.startswith("["):
+            if start is not None:
+                break  # Both [table] and [[table]] end the previous section.
+            if line.startswith("[["):
                 continue
-        new_section.append(line)
-        i += 1
+            path = []
+            while isinstance(statement, dict) and len(statement) == 1:
+                key, statement = next(iter(statement.items()))
+                path.append(key)
+            if path == target:
+                start, stop = first, pos
+        elif start is not None:
+            keys[next(iter(statement))] = first, pos
+            stop = pos
+    return start, stop, keys
 
-    if remaining:
-        # Insert before trailing blank lines of the section
-        insert_at = len(new_section)
-        while insert_at > 1 and new_section[insert_at - 1].strip() == "":
-            insert_at -= 1
-        added = [f"{k} = {format_toml_value(v)}" for k, v in remaining.items()]
-        new_section[insert_at:insert_at] = added
 
-    merged = lines[:start] + new_section + lines[end:]
-    out = eol.join(merged) + (eol if text.endswith(("\n", "\r\n")) or not text else "")
-    _validate_toml(out)
+def _edit_section(text: str, section_path: List[str], updates: Optional[Dict[str, Any]]) -> str:
+    if tomllib is None:
+        raise RuntimeError("Editing a configuration requires Python 3.11 or newer.")
+    expected = tomllib.loads(text)
+    lines = text.splitlines(keepends=True)
+    start, stop, keys = _section(lines, section_path)
+    eol = "\r\n" if "\r\n" in text else "\n"
+    parent = expected
+    for key in section_path[:-1]:
+        parent = parent.setdefault(key, {})
+        if not isinstance(parent, dict):
+            raise ValueError("Cannot edit a nested array or scalar as an ordinary table.")
+    name = section_path[-1]
+    if updates is None:
+        if start is None:
+            return text
+        del parent[name]
+        del lines[start:stop]
+    else:
+        current = parent.setdefault(name, {})
+        if not isinstance(current, dict):
+            raise ValueError("The target is not an ordinary TOML table.")
+        current.update(updates)
+        if start is None:
+            if lines and lines[-1].strip():
+                lines.append(eol if lines[-1].endswith("\n") else eol * 2)
+            lines.append(format_section_header(section_path) + eol)
+            stop = len(lines)
+        additions = []
+        replacements = []
+        for key, value in updates.items():
+            assignment = f"{format_section_header([key])[1:-1]} = {format_toml_value(value)}"
+            if key in keys:
+                a, b = keys[key]
+                indent = re.match(r"[ \t]*", lines[a]).group()
+                ending = eol if lines[b - 1].endswith("\n") else ""
+                replacements.append((a, b, indent + assignment + ending))
+            else:
+                additions.append(assignment + eol)
+        if additions:
+            if not lines[stop - 1].endswith("\n"):
+                additions.insert(0, eol)
+            lines[stop:stop] = additions
+        for a, b, replacement in sorted(replacements, reverse=True):
+            lines[a:b] = [replacement]
+
+    out = "".join(lines)
+    actual = tomllib.loads(out)
+    if updates is None:
+        # Removing the last leaf can also remove its implicit parent tables.
+        node = actual
+        for key in section_path[:-1]:
+            node = node.setdefault(key, {})
+    if actual != expected:
+        raise ValueError("Refusing a TOML edit that would change unrelated settings.")
     return out
+
+
+def upsert_section_keys(text: str, section_path: List[str], updates: Dict[str, Any]) -> str:
+    return _edit_section(text, section_path, updates)
 
 
 def remove_section(text: str, section_path: List[str]) -> str:
-    """Surgically remove a TOML section if present."""
-    eol = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines()
-    bounds = _find_section_bounds(lines, section_path)
-    if bounds is None:
-        return text
-    start, end = bounds
-    # Also remove one preceding blank line if it would leave double blanks
-    if start > 0 and lines[start - 1].strip() == "":
-        start -= 1
-    merged = lines[:start] + lines[end:]
-    out = eol.join(merged).rstrip() + eol if merged else ""
-    _validate_toml(out)
-    return out
-
-
-def _brackets_balanced(s: str) -> bool:
-    depth = 0
-    in_quote: Optional[str] = None
-    i = 0
-    while i < len(s):
-        ch = s[i]
-        if in_quote:
-            if ch == "\\" and in_quote == '"' and i + 1 < len(s):
-                i += 2
-                continue
-            if ch == in_quote:
-                in_quote = None
-        else:
-            if ch in ('"', "'"):
-                in_quote = ch
-            elif ch == "#":
-                # Ignore only the comment, not subsequent lines in this array.
-                i = s.find("\n", i)
-                if i < 0:
-                    break
-            elif ch == "[":
-                depth += 1
-            elif ch == "]":
-                depth -= 1
-        i += 1
-    return depth <= 0
+    return _edit_section(text, section_path, None)
 
 
 def _validate_toml(text: str) -> None:

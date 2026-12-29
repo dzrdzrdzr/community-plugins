@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import DEFAULT_STATE_DIR_NAME
 from .doctor import parse_npx_package_and_extra_args, resolve_npm_bin_entrypoint
 from .locks import try_lock
-from .process_tree import IS_WINDOWS, _subprocess_creationflags
+from .process_tree import IS_WINDOWS
 from .toml_edit import default_codex_dir, default_config_path, load_config, upsert_section_keys, write_config_safely
 
 
@@ -105,8 +105,10 @@ def _is_daemon_alive(info: Optional[dict]) -> bool:
         return False
 
 
-def _send_control_command(cmd_type: str, state_dir: Optional[Path] = None, extra: Optional[dict] = None) -> Optional[dict]:
-    info = load_daemon_info(state_dir)
+def _send_control_command(cmd_type: str, state_dir: Optional[Path] = None, extra: Optional[dict] = None,
+                          *, info: Optional[dict] = None) -> Optional[dict]:
+    if info is None:
+        info = load_daemon_info(state_dir)
     if not info:
         return None
     host = info.get("host", "127.0.0.1")
@@ -160,6 +162,31 @@ class _ClientSession:
                 pass
 
 
+class _PosixBackend(subprocess.Popen):
+    """A private session keeps a wrapper's children in the same owned process group."""
+
+    def __init__(self, argv, env, cwd):
+        super().__init__(argv, env=env, cwd=cwd, start_new_session=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def stop_tree(self):
+        import signal
+
+        # A wrapper can exit before a child that inherited its stdout. Signal
+        # only our own session's process group, even if the leader has exited.
+        try:
+            os.killpg(self.pid, signal.SIGTERM)
+            until = time.monotonic() + 0.4
+            while time.monotonic() < until:
+                self.poll()
+                os.killpg(self.pid, 0)
+                time.sleep(0.02)
+            os.killpg(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.wait(timeout=2)
+
+
 class SharedMcpBackend:
     """Hosts ONE stdio MCP child process and multiplexes JSON-RPC 2.0 across multiple clients."""
 
@@ -174,6 +201,7 @@ class SharedMcpBackend:
         self._id_counter = itertools.count(1)
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
+        self._callbacks: Dict[str, Tuple[int, Any]] = {}
         self._cached_init_result: Optional[dict] = None
         self._init_in_flight: bool = False
         self._waiting_init_clients: List[Tuple[int, Any]] = []
@@ -220,17 +248,14 @@ class SharedMcpBackend:
             self._init_in_flight = False
             self._initialized_notified = False
             self._pending.clear()
+            self._callbacks.clear()
             self._waiting_init_clients.clear()
 
-            self._proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                cwd=cwd,
-                env=env,
-                creationflags=_subprocess_creationflags(),
-            )
+            if IS_WINDOWS:
+                from .windows_job import JobProcess
+                self._proc = JobProcess(argv, env, cwd)
+            else:
+                self._proc = _PosixBackend(argv, env, cwd)
             self._started_ts = time.time()
             self._last_activity_ts = self._started_ts
             self._reader_thread = threading.Thread(
@@ -253,9 +278,12 @@ class SharedMcpBackend:
             self._last_activity_ts = time.time()
             # Initialization belongs to the shared backend, even when the first
             # client has gone away. The response still serves any waiting clients.
-            stale = [mid for mid, (cid, _, init) in self._pending.items() if cid == client_id and not init]
-            for mid in stale:
-                self._pending.pop(mid, None)
+            # Keep the originating ID of a detached call until its backend reply.
+            # Reusing another chat for a late server request would leak the callback.
+            for callback_id, (cid, original) in list(self._callbacks.items()):
+                if cid == client_id:
+                    del self._callbacks[callback_id]
+                    self._reject_callback(original, "Client disconnected")
             self._waiting_init_clients = [pair for pair in self._waiting_init_clients if pair[0] != client_id]
 
     def _write_backend(self, msg: dict) -> bool:
@@ -338,7 +366,16 @@ class SharedMcpBackend:
                 self._write_backend({**msg, "params": {**params, "requestId": matches[0]}})
             return
 
-        # 4. Notifications or client-side responses to backend requests
+        # A response is valid once and only from the client that got the request.
+        if not method:
+            rid = msg.get("id")
+            if type(rid) is not str or ("result" in msg) == ("error" in msg):
+                return
+            route = self._callbacks.get(rid)
+            if route and route[0] == client.client_id:
+                del self._callbacks[rid]
+                self._write_backend({**msg, "id": route[1]})
+            return
         self._write_backend(msg)
 
     def _fail_request(self, client: _ClientSession, orig_id: Any, message: str) -> None:
@@ -380,6 +417,9 @@ class SharedMcpBackend:
                     continue
                 self._dispatch_backend_message(msg, source=proc)
         finally:
+            # The reader owns its buffer. Closing it from the shutdown thread
+            # can block behind readline() if a descendant inherited the pipe.
+            proc.stdout.close()
             self._handle_backend_exit(proc)
 
     def _dispatch_backend_message(self, msg: dict, *, source=None) -> None:
@@ -424,13 +464,51 @@ class SharedMcpBackend:
                     wclient.send_json({"jsonrpc": "2.0", "id": woid, "error": msg.get("error", {"code": -32000, "message": "init failed"})})
             return
 
-        # Notification or server-initiated message -> broadcast to all attached clients
         with self._lock:
             if source is not None and source is not self._proc:
                 return
+            if has_id:
+                if type(msg["id"]) in (int, str) and isinstance(msg.get("method"), str):
+                    self._route_callback(msg)
+                return
+            if msg.get("method") == "notifications/cancelled":
+                params = msg.get("params")
+                rid = params.get("requestId") if isinstance(params, dict) else None
+                for callback_id, (cid, original) in self._callbacks.items():
+                    if type(rid) is type(original) and rid == original:
+                        del self._callbacks[callback_id]
+                        owner = self._clients.get(cid)
+                        if owner:
+                            owner.send_json({**msg, "params": {**params, "requestId": callback_id}})
+                        break
+                return
             targets = list(self._clients.values())
-        for c in targets:
-            c.send_json(msg)
+        # Only notifications, never requests or unclaimed responses, can fan out.
+        if msg.get("method"):
+            for client in targets:
+                client.send_json(msg)
+
+    def _reject_callback(self, original_id, message):
+        self._write_backend({"jsonrpc": "2.0", "id": original_id,
+                             "error": {"code": -32000, "message": message}})
+
+    def _route_callback(self, msg):
+        # An MCP server request need not carry the originating tool ID. Never
+        # guess between chats, including a chat whose pending call outlived it.
+        owners = {cid for cid, _, _ in self._pending.values()}
+        if not owners:
+            owners = set(self._clients)
+        target = self._clients.get(next(iter(owners))) if len(owners) == 1 else None
+        if target is None:
+            self._reject_callback(msg["id"], "No unique client for this server request")
+            return
+        if any(original == msg["id"] for _, original in self._callbacks.values()):
+            return  # A duplicate in-flight ID cannot own two replies.
+        callback_id = f"cmg-{next(self._id_counter)}"
+        self._callbacks[callback_id] = (target.client_id, msg["id"])
+        if not target.send_json({**msg, "id": callback_id}):
+            del self._callbacks[callback_id]
+            self._reject_callback(msg["id"], "Client unavailable")
 
     def _handle_backend_exit(self, exited_proc: subprocess.Popen) -> None:
         # The MCP session belongs to one child. A replacement must receive a
@@ -440,11 +518,9 @@ class SharedMcpBackend:
     def maybe_reap_idle(self, now: Optional[float] = None) -> bool:
         t = now if now is not None else time.time()
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
+            if self._proc is None:
                 return False
-            if self._clients:
-                return False
-            if (t - self._last_activity_ts) < self.idle_timeout_sec:
+            if self._proc.poll() is None and (self._clients or t - self._last_activity_ts < self.idle_timeout_sec):
                 return False
             self.shutdown()
             return True
@@ -461,29 +537,17 @@ class SharedMcpBackend:
             clients = list(self._clients.values())
             self._clients.clear()
             self._pending.clear()
+            self._callbacks.clear()
             self._waiting_init_clients.clear()
         for client in clients:
             client.close()
         if proc is not None:
-            if proc.poll() is None:
-                try:
-                    if proc.stdin:
+            try:
+                proc.stop_tree()
+            finally:
+                if proc.stdin is not None:
+                    try:
                         proc.stdin.close()
-                except OSError:
-                    pass
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except Exception:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except Exception:
-                        pass
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
                     except OSError:
                         pass
 
@@ -619,13 +683,28 @@ class McpMuxDaemon:
                 pass
         for b in backends:
             b.shutdown()
-        # Clean up daemon.json only if it belongs to us
-        info = load_daemon_info(self.state_dir)
-        if info and info.get("pid") == os.getpid() and info.get("token") == self.token:
+        # A Windows reader or scanner can briefly prevent deletion. Retry only
+        # while holding the owner lock and recheck the nonce on every attempt.
+        path = daemon_info_path(self.state_dir)
+        for attempt in range(21):
+            if attempt:
+                time.sleep(0.05)
+            info = load_daemon_info(self.state_dir)
+            if info is None:
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    return
+                except OSError:
+                    pass
+                continue
+            if info.get("pid") != os.getpid() or info.get("token") != self.token:
+                return
             try:
-                daemon_info_path(self.state_dir).unlink(missing_ok=True)
-            except OSError:
-                pass
+                path.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                continue
 
     def _idle_reaper_loop(self) -> None:
         while not self._stop_event.wait(10.0):
@@ -901,7 +980,7 @@ def mux_enable_servers(
 
     backup_str = ""
     if apply and planned:
-        text = cfg_path.read_text(encoding="utf-8")
+        text = cfg_path.read_bytes().decode("utf-8")
         for item in planned:
             reg[item["server"]] = item["original"]
             text = upsert_section_keys(
@@ -945,7 +1024,7 @@ def mux_disable_servers(
 
     backup_str = ""
     if apply and restored and cfg_path.exists():
-        text = cfg_path.read_text(encoding="utf-8")
+        text = cfg_path.read_bytes().decode("utf-8")
         for item in restored:
             text = upsert_section_keys(
                 text,
@@ -985,15 +1064,27 @@ def mux_stop(state_dir: Optional[Path] = None) -> dict:
     info = load_daemon_info(state_dir)
     if not info:
         return {"stopped": False, "reason": "daemon not running"}
-    resp = _send_control_command("shutdown", state_dir=state_dir)
+    resp = _send_control_command("shutdown", state_dir=state_dir, info=info)
     if not resp or not resp.get("ok"):
         # A saved PID may have been recycled. Never terminate or erase state
         # when the authenticated control channel cannot confirm ownership.
         return {"stopped": False, "reason": "daemon did not acknowledge shutdown"}
     deadline = time.monotonic() + 6.0
     while time.monotonic() < deadline:
-        current = load_daemon_info(state_dir)
-        if not current or current.get("token") != info.get("token"):
-            return {"stopped": True, "method": "graceful"}
+        # An unreadable record is not proof of shutdown. Do not race cleanup
+        # by reopening daemon.json before its owner has released the lock.
+        path = daemon_info_path(state_dir)
+        with try_lock(path.parent / "daemon.lock") as released:
+            if released:
+                try:
+                    path.stat()
+                except FileNotFoundError:
+                    return {"stopped": True, "method": "graceful"}
+                except OSError:
+                    pass
+                else:
+                    current = load_daemon_info(state_dir)
+                    if current and current.get("token") != info.get("token"):
+                        return {"stopped": False, "reason": "another daemon registered"}
         time.sleep(0.05)
     return {"stopped": False, "reason": "shutdown pending"}
