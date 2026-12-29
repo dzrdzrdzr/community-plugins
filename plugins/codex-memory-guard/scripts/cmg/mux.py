@@ -450,6 +450,14 @@ class SharedMcpBackend:
             self._fail_request(client, request["id"], "Cannot isolate a cancelled call yet. Retry when idle.")
             return
 
+        if self.spec.get("stateless") is not True:
+            # A fresh initialize cannot restore browser handles or subscriptions.
+            # Tell every caller to rebuild its session before any new call runs.
+            self._fail_request(client, request["id"], "Shared session reset after cancellation. "
+                               "Reconnect and restore tool state before retrying.")
+            self.shutdown(expected=self._proc)
+            return
+
         # No live call is being replayed. Preserve the client sockets and
         # initialize a new stateless server before forwarding the unsent call.
         previous, self._proc = self._proc, None
@@ -1221,14 +1229,16 @@ def mux_enable_servers(
     config_path: Optional[Path] = None,
     state_dir: Optional[Path] = None,
     apply: bool = False,
+    *,
+    stateless: bool = False,
 ) -> dict:
     """Wrap selected [mcp_servers.<name>] entries in config.toml behind the singleton mux."""
     cfg_path = config_path or default_config_path()
     with _mapping_update(cfg_path, state_dir, apply):
-        return _enable_servers(server_names, script_path, cfg_path, state_dir, apply)
+        return _enable_servers(server_names, script_path, cfg_path, state_dir, apply, stateless)
 
 
-def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
+def _enable_servers(server_names, script_path, cfg_path, state_dir, apply, stateless):
     cfg = load_config(cfg_path)
     mcp_cfg = cfg.get("mcp_servers") or {}
     reg = load_registry(state_dir)
@@ -1241,7 +1251,6 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
         if market:
             launcher = home.resolve() / DEFAULT_STATE_DIR_NAME / f"{desktop_entry.MUX_PREFIX}{market}.py"
             break
-    prefix = ["-I", "-B"] if market else []
 
     planned: List[dict] = []
     skipped: List[dict] = []
@@ -1274,7 +1283,10 @@ def _enable_servers(server_names, script_path, cfg_path, state_dir, apply):
             "args": args,
             "config_path": str(cfg_path.resolve()),
         }
-        new_args = [*prefix, launcher.as_posix(), "mux", "attach", name]
+        if stateless:
+            spec["stateless"] = True
+        # The tool's Python environment must not control the bridge interpreter.
+        new_args = ["-I", "-B", launcher.as_posix(), "mux", "attach", name]
         if state_dir is not None:
             new_args.extend(["--state-dir", str(state_dir.resolve()).replace("\\", "/")])
         spec["bridge"] = {"command": py_exe, "args": new_args}

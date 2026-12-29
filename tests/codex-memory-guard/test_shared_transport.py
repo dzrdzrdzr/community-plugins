@@ -423,6 +423,118 @@ class EnvironmentIsolationTests(unittest.TestCase):
         self.assertFalse(b._cancelled)
         first.send_json.assert_not_called()
 
+    def test_unconfirmed_cancel_invalidates_all_clients_without_a_stateless_declaration(self):
+        import socket
+        code = (
+            "import sys,json\n"
+            "state=None\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line);method=m['method']\n"
+            " if method=='initialize':result={'capabilities':{}}\n"
+            " elif method=='notifications/cancelled':continue\n"
+            " elif method=='tools/call':\n"
+            "  action=m['params']['action']\n"
+            "  if action=='keep':state='stored'\n"
+            "  if action=='wait':continue\n"
+            "  result={'state':state}\n"
+            " else:continue\n"
+            " print(json.dumps({'id':m['id'],'result':result}),flush=True)\n"
+        )
+        b = mux.SharedMcpBackend("stateful", server(code))
+        channels = []
+        try:
+            for cid in (1, 2):
+                local, peer = socket.socketpair()
+                peer.settimeout(10)
+                client = mux._ClientSession(cid, local)
+                reader = peer.makefile("rb")
+                channels.append((client, peer, reader))
+                b.attach_client(client)
+                b.handle_client_message(client, {"method": "initialize", "id": 1})
+                self.assertIn("result", json.loads(reader.readline()))
+            first, _, inbox = channels[0]
+            def call(idx, action):
+                b.handle_client_message(first, {"method": "tools/call", "id": idx, "params": {"action": action}})
+            call(2, "keep")
+            self.assertEqual(json.loads(inbox.readline())["result"], {"state": "stored"})
+            call(3, "wait")
+            b.handle_client_message(first, {"method": "notifications/cancelled", "params": {"requestId": 3}})
+            call(4, "read")
+            reply = json.loads(inbox.readline())
+            self.assertEqual(reply["id"], 4)
+            self.assertIn("error", reply)
+            self.assertIn("reconnect", reply["error"]["message"].lower())
+            for _, _, reader in channels:
+                self.assertEqual(reader.readline(), b"")
+            self.assertFalse(b.status_dict()["running"])
+            self.assertEqual(b.status_dict()["attached_clients"], 0)
+        finally:
+            b.shutdown()
+            for client, peer, reader in channels:
+                reader.close()
+                peer.close()
+                client.close()
+
+    def test_personal_bridge_ignores_other_python_home_and_passes_it_to_the_tool(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            state = base / "guard data"
+            profile = base / "profile"
+            profile.mkdir()
+            cfg = profile / "config.toml"
+            recorded = base / "launched"
+            home = str(base / "other interpreter")
+            code = ("import os,sys,pathlib\n"
+                    "assert os.environ['PYTHONHOME']==sys.argv[2]\n"
+                    "pathlib.Path(sys.argv[1]).touch();sys.stdin.read()\n")
+            spec = server(code, recorded, home)
+            cfg.write_text('[mcp_servers.demo]\ncommand=' + json.dumps(spec["command"]) +
+                           '\nargs=' + json.dumps(spec["args"]) +
+                           '\n[mcp_servers.demo.env]\nPYTHONHOME=' + json.dumps(home) + '\n')
+            before = load_config(cfg)
+            mux.mux_enable_servers(["demo"], ROOT / "scripts/codex_memory_guard.py", cfg, state, True)
+            launch = load_config(cfg)["mcp_servers"]["demo"]
+            env = dict(os.environ, CODEX_HOME=str(profile), PYTHONHOME=home)
+            with subprocess.Popen([launch["command"], *launch["args"]], env=env, cwd=base,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as bridge:
+                try:
+                    until = time.monotonic() + 18
+                    while not recorded.exists() and time.monotonic() < until:
+                        self.assertIsNone(bridge.poll(), "bridge stopped before the tool received its environment")
+                        time.sleep(.05)
+                    self.assertTrue(recorded.exists())
+                    self.assertEqual(launch["args"][:2], ["-I", "-B"])
+                finally:
+                    bridge.stdin.close()
+                    mux.mux_stop(state)
+                    bridge.wait(timeout=10)
+            self.assertEqual(bridge.returncode, 0)
+            mux.mux_disable_servers(["demo"], config_path=cfg, state_dir=state, apply=True)
+            self.assertEqual(load_config(cfg), before)
+
+    def test_stateless_restart_is_explicit_and_preserves_the_original_launcher(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = base / "config.toml"
+            cfg.write_text('[mcp_servers.demo]\ncommand="node"\nargs=["tool.js"]\n')
+            before = load_config(cfg)
+            cli = [sys.executable, "-I", "-B", str(ROOT / "scripts/codex_memory_guard.py"),
+                   "mux", "--state-dir", str(base), "enable", "demo", "--config", str(cfg), "--json"]
+            for flags in ([], ["--stateless"]):
+                preview = json.loads(subprocess.check_output(cli + flags, timeout=18))
+                self.assertTrue(preview["dry_run"])
+                self.assertFalse(mux.load_registry(base))
+                self.assertEqual(load_config(cfg), before)
+                result = json.loads(subprocess.check_output(cli + flags + ["--apply"], timeout=18))
+                self.assertFalse(result["dry_run"])
+                registration = mux.load_registry(base)["demo"]
+                self.assertEqual(registration.get("stateless", False), bool(flags))
+                self.assertNotIn("stateless", load_config(cfg)["mcp_servers"]["demo"])
+                mux.mux_disable_servers(["demo"], config_path=cfg, state_dir=base, apply=True)
+                self.assertEqual(load_config(cfg), before)
+
     def test_late_prompt_from_cancelled_chat_never_reaches_another_client(self):
         import socket
         with tempfile.TemporaryDirectory() as td:
@@ -444,7 +556,7 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 "   answer=json.loads(sys.stdin.readline())\n"
                 "   emit(id=m['id'],result={'reply':answer['result']['action']})\n"
             )
-            b = mux.SharedMcpBackend("isolation", server(code, ready, release))
+            b = mux.SharedMcpBackend("isolation", dict(server(code, ready, release), stateless=True))
             channels = []
             try:
                 for cid in (1, 2):
@@ -533,7 +645,7 @@ class EnvironmentIsolationTests(unittest.TestCase):
             "send(id=other['id'],result={'answered':reply.get('result',{}).get('action')})\n"
             "sys.stdin.read()\n"
         )
-        b = mux.SharedMcpBackend("cancel", server(code))
+        b = mux.SharedMcpBackend("cancel", dict(server(code), stateless=True))
         channels = []
         try:
             for i in (1, 2):

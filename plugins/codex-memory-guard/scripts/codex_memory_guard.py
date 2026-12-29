@@ -284,12 +284,15 @@ def cmd_mux(args: argparse.Namespace) -> int:
             config_path=cfg_path,
             state_dir=state_dir,
             apply=args.apply,
+            stateless=args.stateless,
         )
         if args.json:
             _print_json(res)
             return 0
         mode = "APPLY" if args.apply else "DRY-RUN (pass --apply to modify config.toml)"
         print(f"=== MCP Singleton Multiplexer - Enable [{mode}] ===")
+        if args.stateless:
+            print("Stateless mode allows a fresh backend after an unacknowledged cancellation.")
         for p in res["planned_or_applied"]:
             print(f"  [+] {p['server']}: route through the local multiplexer")
         for s in res["skipped"]:
@@ -580,6 +583,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_me = mux_sub.add_parser("enable", help="Wrap MCP server(s) in config.toml behind the singleton mux")
     p_me.add_argument("servers", nargs="+", help="MCP server name(s) from [mcp_servers.*]")
     p_me.add_argument("--config", help="Path to Codex config.toml")
+    p_me.add_argument("--stateless", action="store_true",
+                      help="Allow a fresh backend after cancellation only for tools with no session state")
     p_me.add_argument("--apply", action="store_true", help="Write changes to config.toml (creates backup)")
     p_me.add_argument("--json", action="store_true")
     p_me.set_defaults(func=cmd_mux)
