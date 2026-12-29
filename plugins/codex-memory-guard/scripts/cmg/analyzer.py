@@ -371,6 +371,8 @@ def analyze_codex_tree(
     renderer_warn_mb: float = 1536.0,
     app_server_warn_mb: float = 768.0,
     tree_warn_mb: float = 4096.0,
+    *,
+    shared_backend_pids=(),
 ) -> CodexAuditReport:
     """Analyze the entire Codex process tree and classify MCP server waves."""
     pmap: Dict[int, ProcessInfo] = {p.pid: p for p in all_processes}
@@ -395,6 +397,9 @@ def analyze_codex_tree(
             else:
                 break
 
+    # The diagnostic CLI can confirm a live shared worker after its original
+    # bridge exits. Reaping and automatic trimming never supply these roots.
+    seed_pids.update(pid for pid in shared_backend_pids if pid in pmap)
     # BFS downward to collect all descendants
     tree_pids: Set[int] = set(seed_pids)
     queue = list(seed_pids)

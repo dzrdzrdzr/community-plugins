@@ -519,6 +519,78 @@ class EnvironmentIsolationTests(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_mapping_changes_refuse_unreadable_or_invalid_registries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            state, cfg = root / "state", root / "config.toml"
+            cfg.write_text('[mcp_servers.a]\ncommand="node"\nargs=["a.js"]\n'
+                           '[mcp_servers.b]\ncommand="node"\nargs=["b.js"]\n')
+            script = ROOT / "scripts/codex_memory_guard.py"
+            opts = dict(config_path=cfg, state_dir=state, apply=True)
+            mux.mux_enable_servers(["a"], script, **opts)
+            registry = mux.registry_path(state)
+            original = registry.read_bytes()
+            wrapped = cfg.read_bytes()
+            read = Path.read_text
+
+            def flaky(path, *args, **kwargs):
+                if path == registry:
+                    raise PermissionError("temporary lock")
+                return read(path, *args, **kwargs)
+
+            with patch.object(Path, "read_text", flaky):
+                with self.assertRaisesRegex(RuntimeError, "registry"):
+                    mux.mux_enable_servers(["b"], script, **opts)
+                with self.assertRaisesRegex(RuntimeError, "registry"):
+                    mux.mux_disable_servers(["a"], **opts)
+            self.assertEqual(registry.read_bytes(), original)
+            for bad in (b"{bad", b"[]", b'{"a":null}', b'{"a":{"command":[]}}'):
+                registry.write_bytes(bad)
+                with self.assertRaisesRegex(RuntimeError, "registry"):
+                    mux.mux_enable_servers(["b"], script, **opts)
+                self.assertEqual(registry.read_bytes(), bad)
+            self.assertEqual(cfg.read_bytes(), wrapped)
+            registry.write_bytes(original)
+            self.assertEqual(mux.mux_disable_servers(["a"], **opts)["restored"], [{"server": "a"}])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "pidfd_open"),
+                         "Linux pidfd and procfs")
+    def test_detached_child_holding_the_owned_pipe_is_stopped(self):
+        import socket
+        worker = (
+            "import socket,signal,sys,time,pathlib\n"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+            "s=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
+            "ready=pathlib.Path(sys.argv[1]);tmp=ready.with_suffix('.tmp')\n"
+            "tmp.write_text(str(s.getsockname()[1]));tmp.replace(ready)\n"
+            "while ready.exists():time.sleep(.02)\n"
+        )
+        wrapper = ("import sys,subprocess\n"
+                   "p=subprocess.Popen([sys.executable,'-I','-c',sys.argv[1],sys.argv[2]],"
+                   "stdin=subprocess.DEVNULL,start_new_session=True)\nsys.stdin.read()\np.wait()\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "child"
+            b = mux.SharedMcpBackend("isolated", server(wrapper, worker, marker))
+            with subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.stdin.read()"],
+                                  stdin=subprocess.PIPE, start_new_session=True) as separate:
+                try:
+                    b.ensure_started()
+                    wait_file(marker, seconds=15)
+                    port = int(marker.read_text())
+                    with socket.create_connection(("127.0.0.1", port), timeout=2):
+                        pass
+                    b.shutdown()
+                    b._reader_thread.join(3)
+                    self.assertFalse(b._reader_thread.is_alive())
+                    with self.assertRaises(OSError):
+                        socket.create_connection(("127.0.0.1", port), timeout=.5).close()
+                    self.assertIsNone(separate.poll())
+                finally:
+                    marker.unlink(missing_ok=True)
+                    b.shutdown()
+                    separate.stdin.close()
+                    separate.wait(timeout=6)
+
     def test_relative_workdir_preserves_the_bridge_directory(self):
         from cmg.toml_edit import load_config
         with tempfile.TemporaryDirectory() as tmp:

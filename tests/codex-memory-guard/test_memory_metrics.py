@@ -70,6 +70,40 @@ class MemoryMetricTests(unittest.TestCase):
                         self.assertNotIn('"pid"', raw)
                         self.assertNotIn("null", raw)
 
+    def test_public_audit_keeps_verified_shared_backend_after_first_bridge_exits(self):
+        from cmg import mux
+        system, original = self.snapshot()
+        host = original[0]
+        daemon = process_tree.ProcessInfo(105, host.pid, "python",
+                                          "python -I -B codex_memory_guard.py mux daemon",
+                                          host.creation_ts + 1, 8192, 8192, None, 0)
+        worker = process_tree.ProcessInfo(106, 105, "python", "private-tool", host.creation_ts + 2,
+                                          100 * 2**20, 100 * 2**20, None, 0)
+        info = {"host": "127.0.0.1", "pid": 105, "port": 18300, "token": "test-value"}
+        status = {"ok": True, "pid": 105, "backends": [{"pid": 106, "attached_clients": 1, "running": True}]}
+
+        def read():
+            with patch.object(cli, "take_snapshot", return_value=(system, [host, daemon, worker])), \
+                    patch.object(cli, "load_config", return_value={}), \
+                    patch.object(mux, "load_daemon_info", return_value=info), \
+                    patch.object(mux, "_send_control_command", return_value=status), \
+                    redirect_stdout(io.StringIO()) as out:
+                cli.main(["audit", "--share"])
+            self.assertNotIn("private-tool", out.getvalue())
+            self.assertNotIn("test-value", out.getvalue())
+            return json.loads(out.getvalue())["codex_tree"]
+
+        self.assertEqual(read()["rss_gb"], .11)
+        daemon.ppid = 1
+        self.assertEqual(read()["rss_gb"], .11)
+        worker.ppid = 109
+        self.assertEqual(read()["rss_gb"], .01)
+        worker.ppid = daemon.pid
+        status["pid"] = 110
+        self.assertEqual(read()["rss_gb"], .01)
+        status.clear()
+        self.assertEqual(read()["rss_gb"], .01)
+
     def test_windows_metrics_remain_unchanged(self):
         system = process_tree.SystemMemoryInfo(1000, 500, 500)
         row = process_tree.ProcessInfo(12, 1, "codex.exe", "codex app-server", 1,

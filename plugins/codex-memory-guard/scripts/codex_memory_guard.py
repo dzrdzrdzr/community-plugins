@@ -41,6 +41,7 @@ from cmg.installer import check_uninstall_mappings, default_agents_plugins_dir, 
 from cmg.mux import (
     McpMuxDaemon,
     attach_stdio_bridge,
+    audit_backend_pids,
     mux_disable_servers,
     mux_enable_servers,
     mux_status,
@@ -92,6 +93,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         renderer_warn_mb=args.renderer_warn_mb,
         app_server_warn_mb=args.app_server_warn_mb,
         tree_warn_mb=args.tree_warn_mb,
+        shared_backend_pids=audit_backend_pids(procs, Path(args.state_dir) if args.state_dir else None),
     )
     data = report.to_dict()
     if args.share:
@@ -538,6 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
     # audit
     p_audit = sub.add_parser("audit", help="Inspect system RAM and the full Codex process tree")
     p_audit.add_argument("--config", help="Path to Codex config.toml")
+    p_audit.add_argument("--state-dir", help="Inspect shared tools in this Memory Guard state directory")
     p_audit.add_argument("--renderer-warn-mb", type=float, default=1536.0)
     p_audit.add_argument("--app-server-warn-mb", type=float, default=768.0)
     p_audit.add_argument("--tree-warn-mb", type=float, default=4096.0)

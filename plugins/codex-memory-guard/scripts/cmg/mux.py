@@ -86,12 +86,21 @@ def daemon_info_path(state_dir: Optional[Path] = None) -> Path:
 
 def load_registry(state_dir: Optional[Path] = None) -> Dict[str, dict]:
     p = registry_path(state_dir)
-    if not p.exists():
-        return {}
+    if p.is_symlink():
+        raise RuntimeError("Refusing to edit a linked shared server registry.")
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("Cannot read the existing shared server registry. Check access and JSON.") from exc
+    if not isinstance(data, dict) or any(
+        not isinstance(spec, dict) or not isinstance(spec.get("command"), str)
+        or not spec["command"] or not isinstance(spec.get("args", []), list)
+        for spec in data.values()
+    ):
+        raise RuntimeError("Invalid shared server registry. Restore a valid copy before changing mappings.")
+    return data
 
 
 def save_registry(data: Dict[str, dict], state_dir: Optional[Path] = None) -> None:
@@ -162,6 +171,31 @@ def _send_control_command(cmd_type: str, state_dir: Optional[Path] = None, extra
             return json.loads(line) if line else None
     except Exception:
         return None
+
+
+def audit_backend_pids(processes, state_dir=None):
+    """Only count live workers confirmed by the local daemon and the OS snapshot."""
+    info = load_daemon_info(state_dir)
+    if not info or type(info.get("pid")) is not int or not info.get("token"):
+        return set()
+    index = {p.pid: p for p in processes}
+    daemon = index.get(info["pid"])
+    if not daemon or "codex_memory_guard.py" not in daemon.command_line or "daemon" not in daemon.command_line.split():
+        return set()
+    if type(info.get("port")) is not int or not 0 < info["port"] < 65536:
+        return set()
+    result = _send_control_command("status", state_dir, info=info)
+    if (not isinstance(result, dict) or result.get("ok") is not True or result.get("pid") != daemon.pid
+            or not isinstance(result.get("backends"), list)):
+        return set()
+    verified = set()
+    for row in result["backends"]:
+        if not isinstance(row, dict) or row.get("running") is not True or type(row.get("pid")) is not int:
+            continue
+        worker = index.get(row["pid"])
+        if worker and worker.ppid == daemon.pid and worker.creation_ts >= daemon.creation_ts > 0:
+            verified.add(worker.pid)
+    return verified
 
 
 class _WriteBuffer:
@@ -249,22 +283,95 @@ class _PosixBackend(subprocess.Popen):
         super().__init__(argv, env=env, cwd=cwd, start_new_session=True,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def stop_tree(self):
+    def _detached_pipe_children(self, handles):
+        """Pin Linux descendants outside the group that still own our output pipe."""
         import signal
 
-        # A wrapper can exit before a child that inherited its stdout. Signal
-        # only our own session's process group, even if the leader has exited.
+        if not (sys.platform.startswith("linux") and hasattr(os, "pidfd_open")
+                and hasattr(signal, "pidfd_send_signal")) or self.poll() is not None:
+            return []
         try:
-            os.killpg(self.pid, signal.SIGTERM)
-            until = time.monotonic() + 0.4
-            while time.monotonic() < until:
-                self.poll()
-                os.killpg(self.pid, 0)
-                time.sleep(0.02)
-            os.killpg(self.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.wait(timeout=2)
+            pipe = os.fstat(self.stdout.fileno())
+        except (OSError, ValueError):
+            return []
+        result, seen, pending = [], {self.pid}, [self.pid]
+        while pending:
+            parent = pending.pop()
+            try:
+                tasks = list(Path(f"/proc/{parent}/task").iterdir())
+            except OSError:
+                continue
+            for task in tasks:
+                try:
+                    children = (task / "children").read_text(encoding="ascii").split()
+                except OSError:
+                    continue
+                for value in children:
+                    pid = int(value)
+                    if pid in seen:
+                        continue
+                    seen.add(pid)
+                    proc = Path(f"/proc/{pid}")
+                    try:
+                        # Check parentage after opening the handle. A recycled
+                        # PID cannot redirect a signal sent through the pidfd.
+                        fd = os.pidfd_open(pid)
+                        handles.callback(os.close, fd)
+                        stat = (proc / "stat").read_bytes().rpartition(b")")[-1].split()
+                        if len(stat) < 3 or int(stat[1]) != parent or proc.stat().st_uid != os.geteuid():
+                            continue
+                        pending.append(pid)
+                        if int(stat[2]) != self.pid and os.path.samestat(pipe, (proc / "fd/1").stat()):
+                            result.append(fd)
+                    except (OSError, ValueError):
+                        continue  # Exited, inaccessible or unverified.
+        return result
+
+    def stop_tree(self):
+        import select
+        import signal
+
+        with ExitStack() as handles:
+            detached = self._detached_pipe_children(handles)
+            # Only the private group and verified pipe owners can be signalled.
+            group_alive = True
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if group_alive:
+                    try:
+                        os.killpg(self.pid, sig)
+                    except ProcessLookupError:
+                        group_alive = False
+                for fd in detached:
+                    try:
+                        signal.pidfd_send_signal(fd, sig)
+                    except ProcessLookupError:
+                        pass
+                if sig == signal.SIGKILL:
+                    break
+                until = time.monotonic() + 0.4
+                while time.monotonic() < until:
+                    self.poll()
+                    if group_alive:
+                        try:
+                            os.killpg(self.pid, 0)
+                        except ProcessLookupError:
+                            group_alive = False
+                    if not group_alive and not detached:
+                        break
+                    time.sleep(0.02)
+            self.wait(timeout=2)
+            if detached:
+                poller = select.poll()
+                for fd in detached:
+                    poller.register(fd, select.POLLIN)
+                deadline = time.monotonic() + 2
+                remaining = set(detached)
+                while remaining:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("A shared worker still owns the output pipe.")
+                    for fd, _ in poller.poll(50):
+                        poller.unregister(fd)
+                        remaining.remove(fd)
 
 
 @dataclass
