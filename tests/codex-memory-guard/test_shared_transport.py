@@ -551,6 +551,36 @@ class EnvironmentIsolationTests(unittest.TestCase):
             mux.mux_disable_servers(["example"], config_path=cfg, state_dir=state, apply=True)
             self.assertEqual(load_config(cfg), original)
 
+    def test_cached_and_pending_initialization_reject_incompatible_clients(self):
+        for cached in (True, False):
+            for requested in ({"protocolVersion": "2025-11-25", "capabilities": {"sampling": {}}},
+                              {"protocolVersion": "2024-11-05", "capabilities": {}}):
+                with self.subTest(cached=cached, requested=requested):
+                    b = mux.SharedMcpBackend("compatibility", {})
+                    b.ensure_started = Mock()
+                    b._write_backend = Mock(return_value=True)
+                    one, two, three = (Mock(client_id=i) for i in range(1, 4))
+                    for client in (one, two, three):
+                        b.attach_client(client)
+                    agreed = {"protocolVersion": "2025-11-25", "capabilities": {}}
+                    b.handle_client_message(one, {"method": "initialize", "id": 1, "params": agreed})
+                    mid = b._write_backend.call_args.args[0]["id"]
+                    b.detach_client(one.client_id)
+                    if cached:
+                        b._dispatch_backend_message({"id": mid, "result": agreed})
+                    b.handle_client_message(two, {"method": "initialize", "id": 2, "params": requested})
+                    two.send_json.assert_called_once()
+                    self.assertIn("error", two.send_json.call_args.args[0])
+                    two.close.assert_called_once()
+                    b.handle_client_message(two, {"method": "tools/call", "id": 3})
+                    b.handle_client_message(three, {"method": "initialize", "id": 4, "params": agreed})
+                    if not cached:
+                        b._dispatch_backend_message({"id": mid, "result": agreed})
+                    self.assertEqual(three.send_json.call_args.args[0]["result"], agreed)
+                    self.assertEqual(b._write_backend.call_count, 1)
+                    self.assertEqual(b.status_dict()["attached_clients"], 1)
+                    b.shutdown()
+
     def test_heartbeat_works_with_multiple_idle_clients(self):
         backend = mux.SharedMcpBackend("ping", {})
         backend.ensure_started = Mock()

@@ -143,14 +143,15 @@ def _register_change(args):
         kernel.CloseHandle(process)
 
 
-def _matches(current, expected):
+def _matches(current, expected, *, allow_disabled=False):
     # schtasks /Query /XML omits default values such as LeastPrivilege and Enabled.
     keys = ("Subscription", "Command", "Arguments", "UserId", "LogonType", "ExecutionTimeLimit",
             "DisallowStartIfOnBatteries", "StopIfGoingOnBatteries")
     return (
         len(current.findall(".//{*}Actions/*")) == len(current.findall(".//{*}Triggers/*")) == 1
         and current.findtext(".//{*}RunLevel", "LeastPrivilege") == "LeastPrivilege"
-        and all(e.text == "true" for e in current.findall(".//{*}Enabled"))
+        and all(e.text == "true" or (allow_disabled and e.text == "false")
+                for e in current.findall(".//{*}Enabled"))
         and all(current.findtext(".//{*}" + k) == expected.findtext(".//{*}" + k) for k in keys)
     )
 
@@ -176,9 +177,11 @@ def configure(action):
     current = _registered(name)
     via_shell = sid.endswith("-500")
     migrate = (via_shell and current is not None and
-               _matches(current, ET.fromstring(task_xml(sid, interpreter, script, direct=True))))
+               _matches(current, ET.fromstring(task_xml(sid, interpreter, script, direct=True)),
+                        allow_disabled=action == "disable"))
     if current is not None and action != "status" and not migrate:
-        same = _matches(current, ET.fromstring(task_xml(sid, interpreter, script)))
+        same = _matches(current, ET.fromstring(task_xml(sid, interpreter, script)),
+                        allow_disabled=action == "disable")
         if not same or (via_shell and not _shell_link(interpreter, script)):
             raise RuntimeError("A different install owns desktop activation. Disable it from that install first.")
     if action == "enable" and via_shell:

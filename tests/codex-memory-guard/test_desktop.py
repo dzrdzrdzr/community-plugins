@@ -72,6 +72,35 @@ class DesktopTests(unittest.TestCase):
             self.assertFalse(_matches(ET.fromstring(xml.replace(old, new)), task))
 
     @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_owned_disabled_task_is_removable_without_accepting_a_different_task(self):
+        from cmg import activation
+        sid = "S-1-5-21-100"
+        interpreter = Path(sys.executable).with_name("pythonw.exe")
+        script = Path(__file__).resolve()
+        original = activation.task_xml(sid, interpreter, script)
+        with patch.object(activation, "user_sid", return_value=sid), \
+                patch.object(activation, "_entrypoint", return_value=script):
+            for change in (original.replace("<Enabled>true", "<Enabled>false"),
+                           original.replace("<Settings>", "<Settings><Enabled>false</Enabled>")):
+                disabled = ET.fromstring(change)
+                with patch.object(activation, "_registered", return_value=disabled), \
+                        patch.object(activation, "_register_change") as write:
+                    self.assertFalse(activation.configure("status")["enabled"])
+                    write.assert_not_called()
+                with patch.object(activation, "_registered", side_effect=[disabled, None]), \
+                        patch.object(activation, "_register_change") as write:
+                    self.assertFalse(activation.configure("disable")["registered"])
+                    write.assert_called_once_with(["/Delete", "/TN", activation.task_name(sid), "/F"])
+                for before, after in [("watch desktop", "watch run --apply"), (sid, sid+"1"),
+                                      ("EventID=201", "EventID=211"), ("LeastPrivilege", "HighestAvailable")]:
+                    foreign = ET.fromstring(change.replace(before, after))
+                    with patch.object(activation, "_registered", return_value=foreign), \
+                            patch.object(activation, "_register_change") as write:
+                        with self.assertRaisesRegex(RuntimeError, "different install"):
+                            activation.configure("disable")
+                        write.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
     def test_disabled_plugin_stays_off(self):
         with patch.object(watch, "load_config", return_value={"plugins": {}}), \
                 patch("cmg.windows.desktop_handle") as find:

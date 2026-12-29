@@ -16,6 +16,8 @@ import tomllib
 
 NAME = "codex-memory-guard"
 MUX_PREFIX = "codex_memory_guard-mux-"
+PERSONAL_SELECTION = "personal-runtime.txt"
+SELECTION_MARKER = b"codex-memory-guard@personal\n"
 MARKER = b'"""Resolve a native plugin by its exact cache identity,'
 
 
@@ -35,7 +37,7 @@ def market_name(root: Path, home: Path) -> str | None:
 
 
 def script_for(home: Path, market: str) -> Path | None:
-    """Refuse to guess when two versions, unrelated data or links are present."""
+    """Require a single verified version or the personal installer's explicit selection."""
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", market):
         return None
     base = home.resolve() / "plugins" / "cache" / market / NAME
@@ -43,6 +45,12 @@ def script_for(home: Path, market: str) -> Path | None:
         if base.resolve() != base or not base.is_dir():
             return None
         versions = [d for d in base.iterdir() if d.is_dir()]
+        if len(versions) > 1 and market == "personal":
+            selection = home.resolve() / "memory-guard" / PERSONAL_SELECTION
+            if selection.is_symlink() or selection.resolve() != selection:
+                return None
+            selected = selection.read_bytes()
+            versions = [d for d in versions if SELECTION_MARKER + d.name.encode("utf-8") == selected]
         if len(versions) != 1:
             return None
         root = versions[0]
@@ -57,6 +65,7 @@ def script_for(home: Path, market: str) -> Path | None:
     except (OSError, ValueError):
         return None
 
+
 def enabled(home: Path, source: str) -> bool:
     try:
         with (home / "config.toml").open("rb") as handle:
@@ -67,15 +76,15 @@ def enabled(home: Path, source: str) -> bool:
         return False
 
 
-def install_entry(path: Path, home: Path, source: str, script: Path) -> None:
-    """Publish a small, isolated Python launcher without overwriting user files."""
-    if script_for(home, source) != script:
-        raise RuntimeError("Cannot verify the installed marketplace version.")
+def _check_managed(path: Path, home: Path, marker: bytes) -> None:
     if path.is_symlink() or path.resolve() != home.resolve() / "memory-guard" / path.name:
-        raise RuntimeError("Refusing a linked plugin launcher.")
-    if path.exists() and not path.read_bytes().startswith(MARKER):
-        raise RuntimeError("An unrelated file occupies the plugin launcher path.")
-    payload = Path(__file__).read_bytes()
+        raise RuntimeError("Refusing a linked plugin launcher or selector.")
+    if path.exists() and (not path.is_file() or not path.read_bytes().startswith(marker)):
+        raise RuntimeError("An unrelated file occupies the plugin launcher or selector path.")
+
+
+def _publish(path: Path, home: Path, marker: bytes, payload: bytes) -> None:
+    _check_managed(path, home, marker)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         f.write(payload)
@@ -83,6 +92,33 @@ def install_entry(path: Path, home: Path, source: str, script: Path) -> None:
         Path(f.name).replace(path)
     finally:
         Path(f.name).unlink(missing_ok=True)
+
+
+def install_entry(path: Path, home: Path, source: str, script: Path) -> None:
+    """Publish a small isolated launcher without overwriting user files."""
+    if script_for(home, source) != script:
+        raise RuntimeError("Cannot verify the installed marketplace version.")
+    _publish(path, home, MARKER, Path(__file__).read_bytes())
+
+
+def personal_upgrade(home: Path, version: str, *, check_only: bool) -> None:
+    """Keep previous cache directories intact without stranding older bridges."""
+    home = home.resolve()
+    cache = home / "plugins" / "cache" / "personal" / NAME
+    selected = home / "memory-guard" / PERSONAL_SELECTION
+    bridge = selected.with_name(f"{MUX_PREFIX}personal.py")
+    if not cache.is_dir() or not any(p.is_dir() and p.name != version for p in cache.iterdir()):
+        return
+    _check_managed(selected, home, SELECTION_MARKER)
+    _check_managed(bridge, home, MARKER)
+    if check_only:
+        return
+    _publish(selected, home, SELECTION_MARKER, SELECTION_MARKER + version.encode("utf-8"))
+    script = cache / version / "scripts" / "codex_memory_guard.py"
+    if script_for(home, "personal") != script:
+        raise RuntimeError("Cannot verify the upgraded personal cache.")
+    if bridge.is_file():
+        install_entry(bridge, home, "personal", script)
 
 
 def launch(entry: Path) -> int:

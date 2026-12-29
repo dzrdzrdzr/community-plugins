@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from . import DEFAULT_STATE_DIR_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
-from .desktop_entry import MUX_PREFIX
+from .desktop_entry import MUX_PREFIX, personal_upgrade
 from .watch import pause_for_uninstall
 from .toml_edit import (
     default_codex_dir,
@@ -150,10 +150,12 @@ def install_plugin(
 
     _check_folder(cache_plugin_dst.parent, container=True)
     _check_folder(cache_plugin_dst)
+    personal_upgrade(c_dir, __version__, check_only=True)
     if marketplace_file.exists():
         json.loads(marketplace_file.read_text(encoding="utf-8"))
     _copy_plugin_tree(source_root, local_plugin_dst)
     _copy_plugin_tree(source_root, cache_plugin_dst)
+    personal_upgrade(c_dir, __version__, check_only=False)
     _upsert_marketplace(marketplace_file, PLUGIN_NAME)
 
     backup_path = ""

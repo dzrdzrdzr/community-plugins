@@ -310,6 +310,7 @@ class SharedMcpBackend:
         self._deferred: Optional[Tuple[int, Optional[dict]]] = None
         self._progress: Dict[int, Tuple[int, Any]] = {}
         self._cached_init_result: Optional[dict] = None
+        self._init_features = None
         self._init_in_flight: bool = False
         self._waiting_init_clients: List[Tuple[int, Any]] = []
         self._initialized_notified: bool = False
@@ -383,6 +384,7 @@ class SharedMcpBackend:
                 self.shutdown(expected=self._proc)
             argv, env, cwd = self._build_launch_command()
             self._cached_init_result = None
+            self._init_features = None
             self._init_in_flight = False
             self._initialized_notified = False
             self._pending.clear()
@@ -588,8 +590,17 @@ class SharedMcpBackend:
 
         # 1. Multiplex `initialize` safely: forward once, cache result for subsequent clients
         if method == "initialize" and has_id:
-            self._initializers[client.client_id] = dict(msg)
             orig_id = msg["id"]
+            params = msg.get("params", {})
+            features = (params.get("protocolVersion"), params.get("capabilities", {})) if isinstance(params, dict) else None
+            negotiated = self._init_in_flight or self._cached_init_result is not None
+            if features is None or not isinstance(features[1], dict) or (negotiated and self._init_features != features):
+                self._fail_request(client, orig_id, "Incompatible MCP protocol or capabilities. "
+                                   "Use a separate tool connection.")
+                self.detach_client(client.client_id)
+                client.close()
+                return
+            self._initializers[client.client_id] = dict(msg)
             if self._cached_init_result is not None:
                 reply = {"jsonrpc": "2.0", "id": orig_id, "result": self._cached_init_result}
                 client.send_json(reply)
@@ -597,6 +608,7 @@ class SharedMcpBackend:
             if self._init_in_flight:
                 self._waiting_init_clients.append((client.client_id, orig_id))
                 return
+            self._init_features = features
             self._init_in_flight = True
             mux_id = next(self._id_counter)
             self._pending[mux_id] = (client.client_id, orig_id, True)
@@ -899,6 +911,7 @@ class SharedMcpBackend:
                 self._outbox.close()
                 self._outbox = None
             self._cached_init_result = None
+            self._init_features = None
             self._init_in_flight = False
             self._initialized_notified = False
             clients = list(self._clients.values())

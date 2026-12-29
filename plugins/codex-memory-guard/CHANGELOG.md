@@ -2,6 +2,7 @@
 
 ## 2.3.8 — 2026-12-30
 
+- Keep personal launchers usable across upgrades with retained cache versions. Allow removal of an owned disabled Windows task. Refuse incompatible MCP client capabilities and protocol versions.
 - Refuse unowned prompts while cancelled subscriptions are pending. Disconnect when an overloaded backend cannot accept a client notification.
 - Keep the correct profile when tools override their home directories. Reload changed working directories and environment settings after the last active client leaves.
 - Honor the bridge working directory, answer heartbeats and keep each resource subscription until the last subscriber leaves.

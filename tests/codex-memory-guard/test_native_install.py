@@ -181,6 +181,58 @@ class NativeInstallTests(unittest.TestCase):
             self.assertTrue(Path(result["codex_cache_dir"]).exists())
             self.assertFalse(list(state.glob("*.stop")))
 
+    def test_personal_upgrade_keeps_the_existing_mux_command_resolvable(self):
+        from cmg import installer, mux
+        from cmg.toml_edit import load_config
+        profile = self.home.parent / "upgrade"
+        opts = dict(agents_plugins_dir=profile / ".agents/plugins", codex_dir=profile / ".codex")
+        home = opts["codex_dir"]
+        home.mkdir(parents=True)
+        conf = home / "config.toml"
+        conf.write_text('[mcp_servers.demo]\ncommand="node"\nargs=["original.js"]\n')
+        prev = profile / "old bundle"
+        shutil.copytree(ROOT, prev, ignore=shutil.ignore_patterns("__pycache__"))
+        marker = prev / ".codex-plugin/plugin.json"
+        manifest = json.loads(marker.read_text(encoding="utf8"))
+        manifest["version"] = "1.9.0"
+        marker.write_text(json.dumps(manifest), encoding="utf8")
+        with patch.object(installer, "__version__", "1.9.0"):
+            old = installer.install_plugin(prev, **opts)
+        prior = Path(old["codex_cache_dir"]) / "scripts/codex_memory_guard.py"
+        before = prior.read_bytes()
+        state = profile / "custom state"
+        mux.mux_enable_servers(["demo"], prior, conf, state, True)
+        saved = load_config(conf)["mcp_servers"]["demo"]
+        result = installer.install_plugin(ROOT, **opts)
+        active = Path(result["codex_cache_dir"]) / "scripts/codex_memory_guard.py"
+        self.assertEqual(desktop_entry.script_for(home, "personal"), active)
+        self.assertEqual(prior.read_bytes(), before)
+        self.assertEqual(load_config(conf)["mcp_servers"]["demo"], saved)
+        self.assertEqual((home / "memory-guard/codex_memory_guard-mux-personal.py").read_bytes(),
+                         Path(desktop_entry.__file__).read_bytes())
+        mux.mux_disable_servers(["demo"], config_path=conf, state_dir=state, apply=True)
+        self.assertTrue(installer.uninstall_plugin(**opts)["uninstalled"])
+        self.assertEqual(load_config(conf)["mcp_servers"]["demo"]["args"], ["original.js"])
+
+    def test_ambiguous_personal_cache_does_not_overwrite_an_unrelated_selector(self):
+        from cmg.installer import install_plugin
+        opts, result = self.personal_install()
+        home = opts["codex_dir"]
+        active = Path(result["codex_cache_dir"])
+        previous = active.with_name("0.0.1")
+        previous.mkdir()
+        marker = home / "memory-guard" / desktop_entry.PERSONAL_SELECTION
+        marker.parent.mkdir(exist_ok=True)
+        marker.write_bytes(b"notes from a different program")
+        source = Path(result["agents_plugin_dir"])
+        local = source / "local-file.txt"
+        local.write_bytes(b"keep me")
+        self.assertIsNone(desktop_entry.script_for(home, "personal"))
+        with self.assertRaisesRegex(RuntimeError, "unrelated"):
+            install_plugin(ROOT, **opts)
+        self.assertEqual(marker.read_bytes(), b"notes from a different program")
+        self.assertEqual(local.read_bytes(), b"keep me")
+
     def test_custom_home_and_exact_cache_identity(self):
         self.assertEqual(default_codex_dir(), self.home)
         self.assertEqual(desktop_entry.market_name(self.package, self.home), "community-plugins")
