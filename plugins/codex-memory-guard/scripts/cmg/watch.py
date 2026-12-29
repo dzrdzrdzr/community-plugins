@@ -150,6 +150,10 @@ def watch_desktop(state_dir=None, *, notify=True):
     """Bind to the desktop main process. Never bind to the CLI or a renderer."""
     if not IS_WINDOWS:
         raise RuntimeError("Desktop activation requires Windows")
+    # Manual invocations can place watch options before the desktop subcommand.
+    import ctypes
+    if ctypes.windll.shell32.IsUserAnAdmin():
+        raise SystemExit("Desktop monitoring requires a non-elevated process.")
     from .windows import desktop_handle, kernel
     if not _enabled():
         return 0

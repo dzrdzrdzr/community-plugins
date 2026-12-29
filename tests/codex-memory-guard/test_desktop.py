@@ -27,6 +27,17 @@ class DesktopTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cli.build_parser().parse_args(["watch", *args, "--apply"])
 
+    @unittest.skipUnless(os.name == "nt", "Packaged Windows desktop")
+    def test_all_desktop_invocations_reject_elevation_before_reading_settings(self):
+        import ctypes
+        for options in ([], ["--state-dir", "custom state"], ["--state-dir=custom"]):
+            args = cli.build_parser().parse_args(["watch", *options, "desktop", "--no-notify"])
+            with self.subTest(options=options), patch.object(ctypes.windll.shell32, "IsUserAnAdmin", return_value=1), \
+                    patch.object(watch, "_enabled", return_value=False) as enabled:
+                with self.assertRaisesRegex(SystemExit, "non-elevated"):
+                    args.func(args)
+                enabled.assert_not_called()
+
     def test_stale_pid_cannot_stop_a_reused_process(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

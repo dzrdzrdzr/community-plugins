@@ -456,7 +456,10 @@ class SharedMcpBackend:
         # Codex already applied a relative cwd when it launched the bridge.
         if self.spec.get("client_cwd") and (not cwd or not os.path.isabs(cwd)):
             cwd = self.spec["client_cwd"]
-        env = _base_environment()
+        # The first bridge may have launched the daemon without its overridden
+        # OS settings. A later bridge has its own baseline, including absences.
+        client_base = self.spec.get("_client_base")
+        env = dict(client_base) if client_base is not None else _base_environment()
         extra_env = settings.get("env") or {}
         scoped_path = self.spec.get("client_path") is not None
         if scoped_path:
@@ -470,6 +473,7 @@ class SharedMcpBackend:
         # Auto-unwrap npx if a local entrypoint is already cached
         base = os.path.basename(cmd.replace("\\", "/")).lower()
         if (unwrap_npx and base in ("npx", "npx.cmd") and env.get("PATH") == os.environ.get("PATH")
+                and (client_base is None or client_base == _base_environment([*extra_env, "PATH"]))
                 and not requires_original_npx(settings, cmd, args, cwd)):
             pkg_spec, extra = parse_npx_package_and_extra_args(args)
             entry = resolve_npm_bin_entrypoint(pkg_spec)
@@ -1127,12 +1131,22 @@ class McpMuxDaemon:
         self.bound_port: int = 0
         self._ownership = ExitStack()
 
-    def _get_or_create_backend(self, server_name: str, *, client_cwd=None, client_path=None) -> Optional[SharedMcpBackend]:
+    def _get_or_create_backend(self, server_name: str, *, client_cwd=None, client_path=None,
+                               client_base=None) -> Optional[SharedMcpBackend]:
         with self._lock:
             if self._stop_event.is_set():
                 return None
             spec = load_registry(self.state_dir).get(server_name)
+            if isinstance(spec, dict) and "_client_base" in spec:
+                spec = None  # Client defaults must never come from the saved registry.
             settings = _server_settings(server_name, spec) if isinstance(spec, dict) else {}
+            if isinstance(spec, dict) and client_base is not None:
+                if not isinstance(client_base, dict) or any(
+                    k not in _BASE_ENV_KEYS or k == "PATH" or not isinstance(v, str)
+                    or "\0" in v or v.startswith("()") for k, v in client_base.items()
+                ):
+                    return None
+                spec = {**spec, "_client_base": dict(client_base)}
             if isinstance(spec, dict) and "config_path" in spec:
                 spec = {**spec, "_launch_identity": _launch_identity(settings)}
             if isinstance(spec, dict) and client_cwd is not None:
@@ -1313,7 +1327,8 @@ class McpMuxDaemon:
             if ctype == "attach":
                 server_name = str(hello.get("server") or "")
                 backend = self._get_or_create_backend(server_name, client_cwd=hello.get("cwd"),
-                                                      client_path=hello.get("search_path"))
+                                                      client_path=hello.get("search_path"),
+                                                      client_base=hello.get("os_base"))
                 if backend is None:
                     conn.sendall((json.dumps({"ok": False, "error": "Server absent or previous configuration still in use"}) + "\n").encode("utf-8"))
                     conn.close()
@@ -1395,7 +1410,7 @@ def _ensure_started(script_path, state_dir, idle_timeout_sec, source_server=None
 
     cmd = [py_exe, "-I", "-B", str(script_path.resolve()), "mux"]
     # Pass storage explicitly so the shared daemon never relies on a
-    # client-specific CODEX_HOME or cwd. Never serialize environment values.
+    # client-specific CODEX_HOME or cwd. Never store environment values on disk.
     cmd.extend(["--state-dir", str(default_mux_dir(state_dir).parent.resolve())])
     excluded = set()
     if source_server is not None:
@@ -1494,7 +1509,11 @@ def attach_stdio_bridge(
         spec = load_registry(state_dir).get(server_name)
         if isinstance(spec, dict):
             settings = _server_settings(server_name, spec)
-            if not any(_env_key(k) == "PATH" for k in (settings.get("env") or {})):
+            overrides = settings.get("env") or {}
+            # Only the OS allowlist crosses loopback. Tool-specific values are
+            # read from that tool's own configuration, never from another client.
+            hello["os_base"] = _base_environment([*overrides, "PATH"])
+            if not any(_env_key(k) == "PATH" for k in overrides):
                 hello["search_path"] = os.environ.get("PATH", os.defpath)
         sock.sendall((json.dumps(hello) + "\n").encode("utf-8"))
         sock.settimeout(None)

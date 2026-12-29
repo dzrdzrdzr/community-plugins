@@ -495,6 +495,70 @@ class EnvironmentIsolationTests(unittest.TestCase):
             finally:
                 mux.mux_stop(state)
 
+    def test_client_baseline_is_limited_and_part_of_worker_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            mux.save_registry({"tool": server("import sys; sys.stdin.read()")}, state)
+            daemon = mux.McpMuxDaemon(state)
+            for invalid in ([], {"PRIVATE_FIXTURE": "hidden"}, {"PATH": "wrong"},
+                            {"HOME": 17}, {"HOME": "x\0y"}, {"USER": "() { invalid; }"}):
+                with self.subTest(value=invalid):
+                    self.assertIsNone(daemon._get_or_create_backend("tool", client_base=invalid))
+            first = daemon._get_or_create_backend("tool", client_base={"HOME": "one"})
+            self.assertEqual(first._build_launch_command()[1], {"HOME": "one"})
+            with patch.object(first, "retire_if_idle", return_value=False):
+                self.assertIs(first, daemon._get_or_create_backend("tool", client_base={"HOME": "one"}))
+                self.assertIsNone(daemon._get_or_create_backend("tool", client_base={"HOME": "two"}))
+            empty = daemon._get_or_create_backend("tool", client_base={})
+            self.assertNotIn("HOME", empty._build_launch_command()[1])
+            self.assertNotIn("_client_base", mux.registry_path(state).read_text(encoding="utf8"))
+
+    def test_second_generated_bridge_keeps_its_own_base_environment(self):
+        from cmg.toml_edit import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg, state = root / "config.toml", root / "state"
+            code = ("import json,os,pathlib,sys\n"
+                    "home=os.getenv('HOME')\n"
+                    "out=pathlib.Path(sys.argv[1])\n"
+                    "out.with_suffix('.tmp').write_text(json.dumps([home==str(out.with_suffix('.home')), "
+                    "'CMG_UNDECLARED_FIXTURE' in os.environ]))\n"
+                    "out.with_suffix('.tmp').replace(out)\n"
+                    "sys.stdin.read()\n")
+            names = ("first", "next")
+            with cfg.open("w", encoding="utf8") as f:
+                for name in names:
+                    spec = server(code, root / name)
+                    f.write(f'[mcp_servers.{name}]\ncommand=' + json.dumps(spec["command"]) +
+                            '\nargs=' + json.dumps(spec["args"]) + '\n')
+                f.write('[mcp_servers.first.env]\nHOME=' + json.dumps(str(root / "first.home")) + '\n')
+            original = load_config(cfg)
+            mux.mux_enable_servers(names, ROOT / "scripts/codex_memory_guard.py", cfg, state, True)
+            try:
+                daemon_pid = None
+                for name in names:
+                    launch = load_config(cfg)["mcp_servers"][name]
+                    env = dict(os.environ, HOME=str(root / (name + ".home")), CMG_UNDECLARED_FIXTURE="absent")
+                    with subprocess.Popen([launch["command"], *launch["args"]], cwd=root, env=env,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                        try:
+                            wait_file(root / name, seconds=25)
+                            status = mux.mux_status(state)
+                            self.assertTrue(status["ok"] and status["pid"])
+                            daemon_pid = daemon_pid or status["pid"]
+                            self.assertEqual(status["pid"], daemon_pid)
+                            self.assertEqual(json.loads((root / name).read_text()), [True, False])
+                            for data in (json.dumps(status), mux.registry_path(state).read_text(encoding="utf8"),
+                                         mux.daemon_info_path(state).read_text(encoding="utf8")):
+                                self.assertNotIn(name + ".home", data)
+                        finally:
+                            proc.stdin.close()
+                            proc.wait(timeout=12)
+            finally:
+                mux.mux_stop(state)
+                mux.mux_disable_servers(names, cfg, state, True)
+                self.assertEqual(load_config(cfg), original)
+
     def test_implicit_state_directory_cannot_be_redirected_by_tool_home(self):
         from cmg.toml_edit import load_config
         with tempfile.TemporaryDirectory() as tmp:

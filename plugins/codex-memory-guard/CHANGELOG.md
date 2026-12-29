@@ -2,6 +2,8 @@
 
 ## 2.3.9 — 2026-12-30
 
+- Reject elevated Windows desktop monitoring even when a custom state directory precedes the desktop command.
+- Preserve each shared tool's own OS defaults when a previous tool has overridden its home directory. Keep explicitly configured values separate.
 - Include verified workers of a standalone Windows multiplexer in memory audits when the first snapshot lacks its command line. Only the registered daemon is checked, using its owner and creation time.
 - Preserve npm configuration overrides regardless of key casing, including lowercase `npm_config_prefix`. Ordinary POSIX environment names stay case-sensitive.
 - Document the four-chat Windows activity and reuse test from 2.3.8.
