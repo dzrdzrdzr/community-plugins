@@ -173,7 +173,7 @@ def requires_original_npx(spec: dict, command: str, args: List[str], cwd=None) -
     env = spec.get("env") or {}
     return bool(spec.get("cwd") or spec.get("env_vars") or "--no-install" in args or
                 "/" in command.replace("\\", "/") or
-                (isinstance(env, dict) and any(str(k).upper() in {
+                (isinstance(env, dict) and any((str(k).upper() if IS_WINDOWS else str(k)) in {
                     "PATH", "PATHEXT", "NODE_PATH", "NPM_CONFIG_PREFIX", "NPM_CONFIG_CACHE",
                     "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"
                 } for k in env)) or _project_needs_npx(cwd, args))

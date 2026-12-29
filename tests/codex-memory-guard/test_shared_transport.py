@@ -904,6 +904,51 @@ class EnvironmentIsolationTests(unittest.TestCase):
         b._dispatch_backend_message(change)
         first.send_json.assert_not_called()
 
+    def test_coalesced_subscription_sends_prompts_only_to_the_original_caller(self):
+        b = mux.SharedMcpBackend("subscriptions", {})
+        b.ensure_started = Mock()
+        b._write_backend = Mock(return_value=True)
+        one, two = Mock(client_id=1), Mock(client_id=2)
+        for client in (one, two):
+            b.attach_client(client)
+            b.handle_client_message(client, {"method": "resources/subscribe", "id": client.client_id,
+                                              "params": {"uri": "test://same"}})
+        self.assertEqual(b._write_backend.call_count, 1)
+        mid = b._write_backend.call_args.args[0]["id"]
+        b._dispatch_backend_message({"method": "elicitation/create", "id": 5, "params": {"message": "private"}})
+        one.send_json.assert_called_once()
+        two.send_json.assert_not_called()
+        callback = one.send_json.call_args.args[0]["id"]
+        reply = {"id": callback, "result": {"action": "accept"}}
+        b.handle_client_message(two, reply)
+        self.assertEqual(b._write_backend.call_count, 1)
+        b.handle_client_message(one, reply)
+        self.assertEqual(b._write_backend.call_args.args[0], {**reply, "id": 5})
+        b._dispatch_backend_message({"id": mid, "result": {}})
+        for client in (one, two):
+            self.assertEqual(client.send_json.call_args.args[0], {"id": client.client_id, "result": {}})
+        b.shutdown()
+
+    def test_case_sensitive_path_exclusions_and_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            spec = {"command": "custom-tool", "args": [], "env": {"path": "data"}}
+            mux.save_registry({"demo": spec}, state)
+            for windows in (False, True):
+                with self.subTest(windows=windows), patch.object(mux, "IS_WINDOWS", windows), \
+                        patch.dict(os.environ, {"PATH": "client-bin"}):
+                    env = mux._base_environment(["path"])
+                    self.assertEqual("PATH" in env, not windows)
+                    self.assertNotIn("PATH", mux._base_environment(["PATH"]))
+                    daemon = mux.McpMuxDaemon(state)
+                    b = daemon._get_or_create_backend("demo", client_path="client-bin")
+                    self.assertEqual("client_path" in b.spec, not windows)
+                    with patch.object(mux.shutil, "which", return_value="resolved"):
+                        _, launched, _ = b._build_launch_command()
+                    self.assertEqual(launched["PATH"], "data" if windows else "client-bin")
+                    self.assertEqual(launched.get("path"), None if windows else "data")
+                    b.shutdown()
+
     def test_abandoned_or_failed_resource_subscription_has_no_local_recipients(self):
         b = mux.SharedMcpBackend("idle", {})
         b.ensure_started = Mock()

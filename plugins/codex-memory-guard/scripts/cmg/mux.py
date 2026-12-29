@@ -47,8 +47,12 @@ _BASE_ENV_KEYS = frozenset({
 })
 
 
+def _env_key(name):
+    return str(name).upper() if IS_WINDOWS else str(name)
+
+
 def _base_environment(exclude=()):
-    keys = _BASE_ENV_KEYS.difference(str(k).upper() for k in exclude)
+    keys = _BASE_ENV_KEYS.difference(_env_key(k) for k in exclude)
     return {key: os.environ[key] for key in keys
             if key in os.environ and not os.environ[key].startswith("()")}
 
@@ -447,7 +451,7 @@ class SharedMcpBackend:
             env["PATH"] = self.spec["client_path"]
         if isinstance(extra_env, dict):
             for k, v in extra_env.items():
-                key = str(k).upper() if IS_WINDOWS else str(k)
+                key = _env_key(k)
                 env[key] = str(v)
                 scoped_path |= key == "PATH"
 
@@ -1009,7 +1013,8 @@ class SharedMcpBackend:
             if change.origin is None:
                 self._reject_callback(msg["id"], "Cannot attribute a prompt during subscription cleanup")
                 return
-            owners.update(cid for cid, _ in change.waiters)
+            # Other subscribers share the result, not the right to answer.
+            owners.add(change.origin[0])
         if not owners:
             owners = set(self._clients)
         target = self._clients.get(next(iter(owners))) if len(owners) == 1 else None
@@ -1127,7 +1132,7 @@ class McpMuxDaemon:
             if isinstance(spec, dict) and client_path is not None:
                 if not isinstance(client_path, str) or "\0" in client_path:
                     return None
-                if not any(str(k).upper() == "PATH" for k in (settings.get("env") or {})):
+                if not any(_env_key(k) == "PATH" for k in (settings.get("env") or {})):
                     spec = {**spec, "client_path": client_path}
             existing = self._backends.get(server_name)
             if existing is not None:
@@ -1477,7 +1482,7 @@ def attach_stdio_bridge(
         spec = load_registry(state_dir).get(server_name)
         if isinstance(spec, dict):
             settings = _server_settings(server_name, spec)
-            if not any(str(k).upper() == "PATH" for k in (settings.get("env") or {})):
+            if not any(_env_key(k) == "PATH" for k in (settings.get("env") or {})):
                 hello["search_path"] = os.environ.get("PATH", os.defpath)
         sock.sendall((json.dumps(hello) + "\n").encode("utf-8"))
         sock.settimeout(None)
