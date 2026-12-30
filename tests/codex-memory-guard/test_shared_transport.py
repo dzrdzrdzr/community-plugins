@@ -281,6 +281,85 @@ class LauncherSelectionTests(unittest.TestCase):
                 install.assert_not_called()
             self.assertEqual(before, cfg.read_bytes())
 
+    def test_backend_logs_and_ping_replies_do_not_extend_unowned_idle_time(self):
+        b = mux.SharedMcpBackend("logger", {}, idle_timeout_sec=5)
+        b.ensure_started = Mock()
+        proc = Mock()
+        proc.poll.return_value = None
+        b._proc = proc
+        b._outbox = mux._WriteBuffer()
+        client = Mock(client_id=1)
+        b.attach_client(client)
+        self.assertFalse(b.maybe_reap_idle(b._last_activity_ts + 60))
+        b.detach_client(1)
+        b._last_activity_ts -= 1  # Make a spurious timestamp reset detectable on coarse clocks.
+        detached = b._last_activity_ts
+        for frame in ({"method": "notifications/message"}, {"method": "ping", "id": 1}):
+            b._dispatch_backend_message(frame, source=proc)
+        self.assertEqual(json.loads(b._outbox.take())["result"], {})
+        self.assertEqual(b._last_activity_ts, detached)
+        self.assertFalse(b.maybe_reap_idle(detached + 4))
+        self.assertTrue(b.maybe_reap_idle(detached + 5))
+        proc.stop_tree.assert_called_once()
+
+    def test_reconnect_during_idle_period_starts_a_fresh_idle_window(self):
+        b = mux.SharedMcpBackend("live", {}, idle_timeout_sec=5)
+        b.ensure_started = Mock()
+        b._proc = Mock()
+        b._proc.poll.return_value = None
+        first, other = Mock(client_id=1), Mock(client_id=2)
+        b.attach_client(first)
+        b.detach_client(1)
+        b.attach_client(other)
+        self.assertFalse(b.maybe_reap_idle(b._last_activity_ts + 500))
+        b.detach_client(2)
+        b._last_activity_ts -= 1  # Make a spurious timestamp reset detectable on coarse clocks.
+        detached = b._last_activity_ts
+        b.detach_client(2)
+        self.assertEqual(b._last_activity_ts, detached)
+        self.assertFalse(b.maybe_reap_idle(detached + 4.9))
+        self.assertTrue(b.maybe_reap_idle(detached + 5))
+
+    def test_idle_cleanup_failure_is_visible_and_other_sweeps_continue(self):
+        import socket
+        with tempfile.TemporaryDirectory() as td:
+            daemon = mux.McpMuxDaemon(Path(td))
+            error, healthy, added = Mock(), Mock(), Mock()
+            daemon._backends = {"first": error, "second": healthy}
+            error.maybe_reap_idle.side_effect = [TimeoutError("private fixture"), False]
+            for worker in (error, healthy, added):
+                worker.status_dict.return_value = {"running": False}
+
+            def wait(_):
+                if healthy.maybe_reap_idle.call_count == 1:
+                    daemon._backends["later"] = added
+                return healthy.maybe_reap_idle.call_count >= 2
+
+            with patch.object(daemon._stop_event, "wait", side_effect=wait):
+                daemon._idle_reaper_loop()
+            self.assertEqual(healthy.maybe_reap_idle.call_count, 2)
+            added.maybe_reap_idle.assert_called_once()
+            left, right = socket.socketpair()
+            with left, right:
+                right.settimeout(5)
+                right.sendall((json.dumps({"type": "status", "token": daemon.token}) + "\n").encode())
+                daemon._handle_connection(left)
+                with right.makefile("rb") as stream:
+                    reply = stream.readline()
+                self.assertNotIn(b"private fixture", reply)
+                row = json.loads(reply)
+                self.assertEqual(row["idle_cleanup_failures"], 1)
+                self.assertEqual(row["last_idle_cleanup_error"], "timeout")
+
+    def test_explicit_daemon_shutdown_attempts_every_worker_and_surfaces_failure(self):
+        daemon = mux.McpMuxDaemon()
+        first, second = Mock(), Mock()
+        first.shutdown.side_effect = TimeoutError("stop failed")
+        with self.assertRaises(TimeoutError):
+            daemon._shutdown(None, [first, second])
+        first.shutdown.assert_called_once()
+        second.shutdown.assert_called_once()
+
     def test_idle_backend_reloads_registry_and_stale_references_cannot_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

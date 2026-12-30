@@ -338,6 +338,9 @@ def cmd_mux(args: argparse.Namespace) -> int:
         print(f"Registered     : {', '.join(st.get('registered_servers') or []) or '(none)'}")
         if sys.platform == "win32" and not running and st.get("registered_servers"):
             print("Windows Codex uses private tools until you start 'mux daemon' in a separate terminal.")
+        if st.get("idle_cleanup_failures"):
+            print(f"Idle cleanup   : {st['idle_cleanup_failures']} failures "
+                  f"(latest: {st['last_idle_cleanup_error']}). Other workers are still checked.")
         for b in st.get("backends") or []:
             print(
                 f"  * {b['server']:<18} running={b['running']} pid={b['pid']} "

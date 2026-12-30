@@ -439,8 +439,9 @@ class SharedMcpBackend:
         self._init_in_flight: bool = False
         self._waiting_init_clients: List[Tuple[int, Any]] = []
         self._initialized_notified: bool = False
-        self._last_activity_ts: float = time.time()
-        self._started_ts: float = 0.0
+        # Only client traffic and membership changes count. A server can log
+        # or ping indefinitely after its last client has left.
+        self._last_activity_ts = time.monotonic()
 
     def _build_launch_command(self, *, unwrap_npx=True) -> Tuple[List[str], Dict[str, str], Optional[str]]:
         cmd = str(self.spec.get("command") or "")
@@ -531,8 +532,7 @@ class SharedMcpBackend:
                 self._proc = JobProcess(argv, env, cwd)
             else:
                 self._proc = _PosixBackend(argv, env, cwd)
-            self._started_ts = time.time()
-            self._last_activity_ts = self._started_ts
+            self._last_activity_ts = time.monotonic()
             self._outbox = _WriteBuffer()
             self._writer_thread = threading.Thread(
                 target=self._stdin_loop, args=(self._proc, self._outbox),
@@ -553,11 +553,12 @@ class SharedMcpBackend:
             if ack is not None and not client.send_json(ack):
                 raise ConnectionError("Client disconnected before attachment")
             self._clients[client.client_id] = client
-            self._last_activity_ts = time.time()
+            self._last_activity_ts = time.monotonic()
 
     def detach_client(self, client_id: int) -> None:
         with self._lock:
-            self._clients.pop(client_id, None)
+            if self._clients.pop(client_id, None) is None:
+                return
             self._initializers.pop(client_id, None)
             if self._roots_owner == client_id:
                 # Never leave another client using the departed workspace.
@@ -574,7 +575,7 @@ class SharedMcpBackend:
             for token, (owner, _) in list(self._progress.items()):
                 if owner == client_id:
                     del self._progress[token]
-            self._last_activity_ts = time.time()
+            self._last_activity_ts = time.monotonic()
             # Reject unanswered prompts before cancelling the originating calls.
             for callback_id, (cid, original) in list(self._callbacks.items()):
                 if cid == client_id and callback_id in self._callbacks:
@@ -607,7 +608,6 @@ class SharedMcpBackend:
         with self._lock:
             if not self._outbox or not self._outbox.offer(msg):
                 return False
-            self._last_activity_ts = time.time()
             return True
 
     def _stdin_loop(self, proc, outbox):
@@ -765,7 +765,7 @@ class SharedMcpBackend:
         self._route_client_message(client, init)
 
     def _route_client_message(self, client: _ClientSession, msg: dict) -> None:
-        self._last_activity_ts = time.time()
+        self._last_activity_ts = time.monotonic()
         method = msg.get("method")
         has_id = "id" in msg and msg["id"] is not None
 
@@ -930,7 +930,6 @@ class SharedMcpBackend:
     def _dispatch_backend_message(self, msg: dict, *, source=None) -> None:
         if not isinstance(msg, dict):
             return
-        self._last_activity_ts = time.time()
         has_id = "id" in msg and msg["id"] is not None
         is_response = has_id and ("result" in msg or "error" in msg)
 
@@ -1077,7 +1076,7 @@ class SharedMcpBackend:
         self.shutdown(expected=exited_proc)
 
     def maybe_reap_idle(self, now: Optional[float] = None) -> bool:
-        t = now if now is not None else time.time()
+        t = now if now is not None else time.monotonic()
         with self._lock:
             if self._proc is None:
                 return False
@@ -1126,7 +1125,7 @@ class SharedMcpBackend:
                 "pid": pid,
                 "attached_clients": len(self._clients),
                 "initialized_cached": self._cached_init_result is not None,
-                "idle_seconds": round(max(0.0, time.time() - self._last_activity_ts), 1),
+                "idle_seconds": round(max(0.0, time.monotonic() - self._last_activity_ts), 1),
                 "idle_timeout_sec": self.idle_timeout_sec,
             }
 
@@ -1149,6 +1148,8 @@ class McpMuxDaemon:
         self._lock = threading.RLock()
         self._backends: Dict[str, SharedMcpBackend] = {}
         self._client_id_counter = itertools.count(1)
+        self._idle_cleanup_failures = 0
+        self._last_idle_cleanup_error = None
         self._stop_event = threading.Event()
         self._server_sock: Optional[socket.socket] = None
         self.bound_port: int = 0
@@ -1274,8 +1275,11 @@ class McpMuxDaemon:
                 sock.close()
             except OSError:
                 pass
-        for b in backends:
-            b.shutdown()
+        # Attempt each owned worker even if one fails. ExitStack propagates
+        # the error, so a failed stop is not reported as graceful.
+        with ExitStack() as stops:
+            for backend in reversed(backends):
+                stops.callback(backend.shutdown)
         # A Windows reader or scanner can briefly prevent deletion. Retry only
         # while holding the owner lock and recheck the nonce on every attempt.
         path = daemon_info_path(self.state_dir)
@@ -1304,7 +1308,15 @@ class McpMuxDaemon:
             with self._lock:
                 backends = list(self._backends.values())
             for b in backends:
-                b.maybe_reap_idle()
+                try:
+                    b.maybe_reap_idle()
+                except Exception as exc:
+                    # Isolate each worker. Never expose exceptions containing
+                    # paths, arguments or environment values in a status reply.
+                    timeout = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                    with self._lock:
+                        self._idle_cleanup_failures += 1
+                        self._last_idle_cleanup_error = "timeout" if timeout else "worker_error"
 
     def _handle_connection(self, conn: socket.socket) -> None:
         rfile = conn.makefile("rb")
@@ -1329,6 +1341,8 @@ class McpMuxDaemon:
             if ctype == "status":
                 with self._lock:
                     b_list = [b.status_dict() for b in self._backends.values()]
+                    failures = self._idle_cleanup_failures
+                    last_error = self._last_idle_cleanup_error
                 reg = load_registry(self.state_dir)
                 resp = {
                     "ok": True,
@@ -1336,6 +1350,8 @@ class McpMuxDaemon:
                     "port": self.bound_port,
                     "registered_servers": sorted(reg.keys()),
                     "backends": b_list,
+                    "idle_cleanup_failures": failures,
+                    "last_idle_cleanup_error": last_error,
                 }
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 conn.close()

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.12 — 2026-12-30
+
+- Stop an unused shared tool after the last client leaves, even when the tool keeps sending logs or pings. Connected clients remain protected.
+- Continue checking other tools if an idle worker fails to stop. `mux status` reports the failure count and a short error category. An explicit shutdown attempts every worker and surfaces failures.
+
 ## 2.3.11 — 2026-12-30
 
 - Cancel unfinished requests when a client disconnects from an optional shared tool. The remaining chat can receive prompts once the server acknowledges cancellation. Shared initialization and other clients' calls remain active.
