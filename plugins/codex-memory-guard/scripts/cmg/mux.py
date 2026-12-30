@@ -427,7 +427,8 @@ class SharedMcpBackend:
         self._id_counter = itertools.count(1)
         # mux_id -> (client_id, original_id, is_initialize)
         self._pending: Dict[int, Tuple[int, Any, bool]] = {}
-        self._callbacks: Dict[str, Tuple[int, Any]] = {}
+        # callback_id -> (client_id, server request id, method)
+        self._callbacks: Dict[str, Tuple[int, Any, str]] = {}
         self._subscriptions: Dict[str, set[int]] = {}
         self._subscription_changes: Dict[int, _SubscriptionChange] = {}
         self._cancelled: Dict[int, int] = {}
@@ -577,7 +578,7 @@ class SharedMcpBackend:
                     del self._progress[token]
             self._last_activity_ts = time.monotonic()
             # Reject unanswered prompts before cancelling the originating calls.
-            for callback_id, (cid, original) in list(self._callbacks.items()):
+            for callback_id, (cid, original, _) in list(self._callbacks.items()):
                 if cid == client_id and callback_id in self._callbacks:
                     del self._callbacks[callback_id]
                     self._reject_callback(original, "Client disconnected")
@@ -866,6 +867,8 @@ class SharedMcpBackend:
             route = self._callbacks.get(rid)
             if route and route[0] == client.client_id:
                 if self._write_backend({**msg, "id": route[1]}):
+                    if route[2] == "roots/list" and "result" in msg:
+                        self._roots_owner = client.client_id
                     del self._callbacks[rid]
                 elif self._proc is not None:
                     # The response reserve is exhausted. Signal a transport
@@ -873,7 +876,7 @@ class SharedMcpBackend:
                     self.shutdown(expected=self._proc)
             return
         if method == "notifications/roots/list_changed":
-            if self._roots_owner not in (None, client.client_id):
+            if self._workspace_client() not in (None, client.client_id):
                 # A shared process cannot represent two changing workspaces.
                 self.shutdown(expected=self._proc)
                 return
@@ -1005,7 +1008,7 @@ class SharedMcpBackend:
             if msg.get("method") == "notifications/cancelled":
                 params = msg.get("params")
                 rid = params.get("requestId") if isinstance(params, dict) else None
-                for callback_id, (cid, original) in self._callbacks.items():
+                for callback_id, (cid, original, _) in self._callbacks.items():
                     if type(rid) is type(original) and rid == original:
                         del self._callbacks[callback_id]
                         owner = self._clients.get(cid)
@@ -1033,14 +1036,23 @@ class SharedMcpBackend:
         if not accepted and self._proc is not None:
             self.shutdown(expected=self._proc)
 
+    def _workspace_client(self):
+        if self._roots_owner is not None:
+            return self._roots_owner
+        # Keep overlapping queries on the first connection. An error or
+        # cancellation removes its route without claiming the workspace.
+        return next((cid for cid, _, method in self._callbacks.values() if method == "roots/list"), None)
+
     def _route_callback(self, msg):
         if msg["method"] == "ping":
             if not self._write_backend({"jsonrpc": "2.0", "id": msg["id"], "result": {}}):
                 self.shutdown(expected=self._proc)
             return
-        if msg["method"] == "roots/list" and self._roots_owner is not None:
-            self._forward_callback(msg, self._clients.get(self._roots_owner))
-            return
+        if msg["method"] == "roots/list":
+            owner = self._workspace_client()
+            if owner is not None:
+                self._forward_callback(msg, self._clients.get(owner))
+                return
         # An MCP server request need not carry the originating tool ID. Never
         # guess between chats, including a chat whose pending call outlived it.
         if self._cancelled:
@@ -1062,10 +1074,10 @@ class SharedMcpBackend:
         if target is None:
             self._reject_callback(msg["id"], "No unique client for this server request")
             return
-        if any(original == msg["id"] for _, original in self._callbacks.values()):
+        if any(original == msg["id"] for _, original, _ in self._callbacks.values()):
             return  # A duplicate in-flight ID cannot own two replies.
         callback_id = f"cmg-{next(self._id_counter)}"
-        self._callbacks[callback_id] = (target.client_id, msg["id"])
+        self._callbacks[callback_id] = (target.client_id, msg["id"], msg["method"])
         if not target.send_json({**msg, "id": callback_id}):
             del self._callbacks[callback_id]
             self._reject_callback(msg["id"], "Client unavailable")

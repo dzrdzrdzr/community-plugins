@@ -218,6 +218,60 @@ class MuxLifecycleTests(unittest.TestCase):
         self.one.send_json.assert_called_once()
         self.two.send_json.assert_called_once()
 
+    def test_initial_roots_reply_stays_with_its_owner_until_disconnect(self):
+        b = self.backend
+        b.handle_client_message(self.one, {"id": 1, "method": "tools/call"})
+        call = b._write_backend.call_args.args[0]["id"]
+        b._dispatch_backend_message({"method": "roots/list", "id": "first"})
+        rid = self.one.send_json.call_args.args[0]["id"]
+        reply = {"id": rid, "result": {"roots": [{"uri": "file:///workspace-a"}]}}
+        b.handle_client_message(self.two, reply)
+        self.assertIsNone(b._roots_owner)
+        b.handle_client_message(self.one, reply)
+        b._dispatch_backend_message({"id": call, "result": {}})
+        self.assertEqual(b._roots_owner, 1)
+        self.one.send_json.reset_mock()
+        b.handle_client_message(self.two, {"id": 2, "method": "tools/call"})
+        b._dispatch_backend_message({"method": "roots/list", "id": "again"})
+        self.one.send_json.assert_called_once()
+        self.two.send_json.assert_not_called()
+        proc = b._proc = Mock()
+        b.detach_client(1)
+        proc.stop_tree.assert_called_once()
+        self.two.close.assert_called_once()
+        self.assertFalse(b._callbacks or b._clients)
+        self.assertIsNone(b._roots_owner)
+
+    def test_concurrent_initial_roots_queries_share_one_provisional_owner(self):
+        b = self.backend
+        b.handle_client_message(self.one, {"id": 1, "method": "tools/call"})
+        call = b._write_backend.call_args.args[0]["id"]
+        b._dispatch_backend_message({"method": "roots/list", "id": 11})
+        b._dispatch_backend_message({"id": call, "result": {}})
+        b.handle_client_message(self.two, {"id": 2, "method": "tools/call"})
+        b._dispatch_backend_message({"method": "roots/list", "id": 12})
+        self.two.send_json.assert_not_called()
+        requests = [c.args[0] for c in self.one.send_json.call_args_list if c.args[0].get("method") == "roots/list"]
+        self.assertEqual(len(requests), 2)
+        b._dispatch_backend_message({"method": "notifications/cancelled", "params": {"requestId": 11}})
+        b.handle_client_message(self.one, {"id": requests[1]["id"], "error": {"code": -1, "message": "unavailable"}})
+        self.assertFalse(b._callbacks)
+        self.assertIsNone(b._roots_owner)
+        b._dispatch_backend_message({"method": "roots/list", "id": 13})
+        self.two.send_json.assert_called_once()
+        self.assertEqual(self.two.send_json.call_args.args[0]["method"], "roots/list")
+
+    def test_initial_roots_query_rejects_conflicting_workspace_notification(self):
+        b = self.backend
+        proc = b._proc = Mock()
+        b.handle_client_message(self.one, {"id": 1, "method": "tools/call"})
+        b._dispatch_backend_message({"method": "roots/list", "id": 7})
+        b.handle_client_message(self.two, {"method": "notifications/roots/list_changed"})
+        proc.stop_tree.assert_called_once()
+        self.one.close.assert_called_once()
+        self.two.close.assert_called_once()
+        self.assertIsNone(b._roots_owner)
+
     def test_disconnected_owner_cannot_transfer_a_callback_to_another_chat(self):
         b = self.backend
         b.handle_client_message(self.one, {"method": "tools/call", "id": 1})

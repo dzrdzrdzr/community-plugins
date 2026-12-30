@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.3.13 — 2026-12-30
+
+- Pin shared workspace queries to the client that supplies the first successful roots response. Overlapping requests use the same client. Conflicting change notifications or the departure of the established owner close the shared connection.
+- Keep separate tool connections for independent projects. Shared mode is optional and has no effect on the desktop watcher's selection rules.
+
 ## 2.3.12 — 2026-12-30
 
 - Stop an unused shared tool after the last client leaves, even when the tool keeps sending logs or pings. Connected clients remain protected.
