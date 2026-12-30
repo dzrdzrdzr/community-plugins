@@ -2,6 +2,11 @@
 
 ## 2.3.13 — 2026-12-30
 
+- Rename the project to **Codex RAM Guard** so Windows users can distinguish RAM monitoring from conversation memory. The repository, plugin ID, command, settings and Windows task retain their original identifiers.
+- Separate packaged Codex desktop and renderer processes from the Windows app server. A standalone CLI still contributes to total memory.
+- Verify the existing launch task through the Windows Task Scheduler API if the command-line query fails. Refuse changes when the task cannot be verified.
+- Reject `watch --state-dir DIR autostart` with guidance for manual monitoring. A scheduled launch uses the default state directory.
+
 - Pin shared workspace queries to the client that supplies the first successful roots response. Overlapping requests use the same client. Conflicting change notifications or the departure of the established owner close the shared connection.
 - Keep separate tool connections for independent projects. Shared mode is optional and has no effect on the desktop watcher's selection rules.
 

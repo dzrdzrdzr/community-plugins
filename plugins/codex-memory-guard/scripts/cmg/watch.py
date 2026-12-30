@@ -1,4 +1,4 @@
-"""Lightweight background watchdog for Codex Memory Guard.
+"""Lightweight background watchdog for Codex RAM Guard.
 
 - Enforces a single-instance PID lockfile.
 - Previews duplicate MCP groups. Only manual --apply sessions may stop processes.
@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import DEFAULT_STATE_DIR_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
+from . import DEFAULT_STATE_DIR_NAME, DISPLAY_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from . import autoclean
 from .desktop_entry import market_name
 from .locks import try_lock
@@ -237,7 +237,7 @@ def run_watch_cycle(
     delivery = "none"
     if message and notify:
         if now - alerts.get(category, last_notify_ts) >= notify_cooldown_sec:
-            delivery = _send_windows_balloon("Codex Memory Guard", message)
+            delivery = _send_windows_balloon(DISPLAY_NAME, message)
             if delivery in ("shown", "submitted"):
                 alerts[category] = now
             alerts["last"] = dict(timestamp=stamp, message=message, delivery=delivery)

@@ -35,6 +35,20 @@ class ReleasePrivacyTests(unittest.TestCase):
         self.assertEqual(run_cli("--version").strip(), "codex-memory-guard " + __version__)
         self.assertIn("## " + __version__ + " ", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 
+    def test_display_name_changes_without_renaming_the_installed_plugin(self):
+        from cmg import DISPLAY_NAME, PLUGIN_NAME
+        manifest = json.loads((ROOT / ".codex-plugin/plugin.json").read_text(encoding="utf8"))
+        self.assertEqual(PLUGIN_NAME, "codex-memory-guard")
+        self.assertEqual(manifest["name"], PLUGIN_NAME)
+        self.assertEqual(manifest["interface"]["displayName"], DISPLAY_NAME)
+        self.assertEqual(DISPLAY_NAME, "Codex RAM Guard")
+        self.assertLessEqual(len(manifest["interface"]["shortDescription"]), 30)
+        self.assertIn(DISPLAY_NAME, cli.build_parser().format_help())
+        self.assertIn(DISPLAY_NAME, (ROOT / "status.cmd").read_text(encoding="utf8"))
+        skill = ROOT / "skills" / PLUGIN_NAME / "SKILL.md"
+        self.assertIn(f"name: {PLUGIN_NAME}\n", skill.read_text(encoding="utf8"))
+        self.assertIn(f"# {DISPLAY_NAME}\n", skill.read_text(encoding="utf8"))
+
     def test_config_round_trip_keeps_private_values_out_of_reports(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

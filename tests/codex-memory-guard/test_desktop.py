@@ -38,6 +38,52 @@ class DesktopTests(unittest.TestCase):
                     args.func(args)
                 enabled.assert_not_called()
 
+    def test_autostart_never_ignores_a_custom_state_directory(self):
+        from unittest.mock import Mock
+        fake = Mock()
+        fake.configure.return_value = {}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {"cmg.activation": fake}), \
+                patch.object(sys, "platform", "win32"), contextlib.redirect_stdout(io.StringIO()):
+            custom = Path(tmp) / "manual state"
+            for action in ("enable", "status", "disable"):
+                args = cli.build_parser().parse_args(["watch", "--state-dir", str(custom), "autostart", action])
+                with self.subTest(action=action), self.assertRaisesRegex(SystemExit, "--state-dir"):
+                    args.func(args)
+            fake.configure.assert_not_called()
+            self.assertFalse(custom.exists())
+            self.assertEqual(cli.main(["watch", "autostart", "status"]), 0)
+            fake.configure.assert_called_once_with("status")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Task Scheduler")
+    def test_task_readback_falls_back_and_retains_ownership_checks(self):
+        from cmg import activation
+        failed = subprocess.CompletedProcess([], 1, stdout=b"")
+        for label in (activation.MARKER, "another application"):
+            body = f"<Task><Description>{label}</Description></Task>".encode("utf-16-le")
+            response = subprocess.CompletedProcess([], 0, stdout=body)
+            with patch.object(activation.subprocess, "run", side_effect=[failed, response]) as commands:
+                if label == activation.MARKER:
+                    self.assertIsNotNone(activation._registered("example"))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Unrelated"):
+                        activation._registered("example")
+                self.assertEqual(Path(commands.call_args.args[0][0]).name.lower(), "cscript.exe")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Task Scheduler")
+    def test_task_query_failure_does_not_authorize_registration(self):
+        from cmg import activation
+        failed = subprocess.CompletedProcess([], 1, stdout=b"")
+        absent = subprocess.CompletedProcess([], 0, stdout="TASK_NOT_FOUND".encode("utf-16-le"))
+        with patch.object(activation.subprocess, "run", side_effect=[failed, absent]):
+            self.assertIsNone(activation._registered("example"))
+        with patch.object(activation, "user_sid", return_value="S-1-5-21-123-1001"), \
+                patch.object(activation, "_entrypoint", return_value=Path("test.py")), \
+                patch.object(activation, "_register_change") as register, \
+                patch.object(activation.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "Could not verify"):
+                activation.configure("enable")
+            register.assert_not_called()
+
     def test_stale_pid_cannot_stop_a_reused_process(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)

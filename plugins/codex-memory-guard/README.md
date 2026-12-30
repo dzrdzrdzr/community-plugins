@@ -1,6 +1,8 @@
-# Codex Memory Guard
+# Codex RAM Guard
 
-Trim memory used by idle MCP servers on Windows while keeping your Codex chats connected. This bundle contains a local skill, a Python CLI and an optional Windows desktop watcher.
+Find duplicate MCP servers and trim idle RAM on Windows without closing your Codex chats.
+
+Formerly **Codex Memory Guard**. The plugin ID stays `codex-memory-guard`.
 
 ## Install from this marketplace
 
@@ -13,7 +15,7 @@ From the repository root, run `npm run test:codex-memory-guard` for the package,
 
 ## First run
 
-Install the plugin from its marketplace in Codex and start a new local conversation. Python 3.11 or later is required. Ask **“Use Codex Memory Guard to report aggregate memory use only. Do not edit settings or stop processes.”**
+Install the plugin from its marketplace in Codex and start a new local conversation. Python 3.11 or later is required. Ask **“Use Codex RAM Guard to report aggregate memory use only. Do not edit settings or stop processes.”**
 
 From this bundle directory you can also run
 

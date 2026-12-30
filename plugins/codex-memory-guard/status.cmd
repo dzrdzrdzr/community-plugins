@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Codex Memory Guard
+echo Codex RAM Guard
 echo.
 python.exe -I -B "%~dp0scripts\codex_memory_guard.py" watch status
 if errorlevel 1 goto failed

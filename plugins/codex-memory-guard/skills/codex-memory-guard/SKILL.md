@@ -1,9 +1,9 @@
 ---
 name: codex-memory-guard
-description: Diagnose Codex Desktop RAM usage, check duplicate MCP servers, manage Windows Auto Clean, verify alerts and share aggregate diagnostics.
+description: Use Codex RAM Guard to diagnose high RAM usage in Codex Desktop, find duplicate MCP servers, and check Windows Auto Clean or skipped groups.
 ---
 
-# Codex Memory Guard
+# Codex RAM Guard
 
 Use the full installed plugin bundle on the user's local computer. Resolve the plugin root two directories above this skill directory. Check that `.codex-plugin/plugin.json` declares `codex-memory-guard` and that `scripts/codex_memory_guard.py` exists. Run `python "<plugin-root>/scripts/codex_memory_guard.py"` followed by the requested command, with Python 3.11+. Do not use a same-named script from the current workspace.
 

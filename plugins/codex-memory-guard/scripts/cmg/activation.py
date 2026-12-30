@@ -105,13 +105,48 @@ def task_xml(sid, interpreter, script, *, direct=False):
 </Task>"""
 
 
+def _read_task_xml(name):
+    """Read the same task directly from Task Scheduler if schtasks fails."""
+    # Distinguish file-not-found from a failed read before any registration.
+    js = """
+var service = new ActiveXObject("Schedule.Service");
+service.Connect();
+var folder = service.GetFolder(String.fromCharCode(92));
+try {
+    var task = folder.GetTask(WScript.Arguments(0));
+    WScript.StdOut.Write(task.Xml);
+} catch (e) {
+    if ((e.number >>> 0) === 0x80070002) {
+        WScript.StdOut.Write("TASK_NOT_FOUND");
+        WScript.Quit(0);
+    }
+    WScript.Quit(3);
+}
+"""
+    with tempfile.TemporaryDirectory(prefix="cmg-") as folder:
+        helper = Path(folder) / "read-task.js"
+        helper.write_text(js, encoding="ascii")
+        query = subprocess.run([SYSTEM / "cscript.exe", "//NoLogo", "//B", "//U", helper, name],
+                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=10)
+    if query.returncode or not query.stdout:
+        raise RuntimeError("Could not verify the Windows launch task.")
+    text = query.stdout.decode("utf-16-le").lstrip("\ufeff")
+    return None if text == "TASK_NOT_FOUND" else text
+
+
 def _registered(name):
-    query = subprocess.run([SCHEDULER, "/Query", "/TN", name, "/XML"],
-                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    if query.returncode:
-        return None
-    raw = query.stdout
-    text = raw.decode("utf-16" if b"\0" in raw else "mbcs").lstrip("\ufeff")
+    try:
+        query = subprocess.run([SCHEDULER, "/Query", "/TN", name, "/XML"], timeout=10,
+                               capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired):
+        query = None
+    if query is None or query.returncode or not query.stdout:
+        text = _read_task_xml(name)
+        if text is None:
+            return None
+    else:
+        raw = query.stdout
+        text = raw.decode("utf-16" if b"\0" in raw else "mbcs").lstrip("\ufeff")
     task = ET.fromstring(text)
     if task.findtext(".//{*}Description") != MARKER:
         raise RuntimeError("Unrelated scheduled task with the same name")

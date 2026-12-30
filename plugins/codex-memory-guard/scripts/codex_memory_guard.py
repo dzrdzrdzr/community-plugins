@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Codex Memory Guard CLI entrypoint.
+"""Codex RAM Guard CLI entrypoint.
 
 Commands:
   audit      Inspect system RAM and the full Codex process tree (frontend, app-server, MCP waves).
@@ -32,7 +32,7 @@ PLUGIN_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from cmg import MARKETPLACE_NAME, PLUGIN_NAME, __version__
+from cmg import DISPLAY_NAME, MARKETPLACE_NAME, PLUGIN_NAME, __version__
 from cmg.desktop_entry import market_name
 from cmg.autoclean import MIN_WORKER_MIB, setting as auto_clean_setting
 from cmg.analyzer import analyze_codex_tree
@@ -125,7 +125,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
             return f"RSS={row['rss_mb']:>7.1f} MiB  Virtual={row['virtual_size_mb']:>7.1f} MiB"
         return f"PrivWS={row['private_ws_mb']:>7.1f} MB  Commit={row['commit_mb']:>7.1f} MB"
 
-    print(f"=== Codex Memory Guard v{__version__} - Audit ===")
+    print(f"=== {DISPLAY_NAME} v{__version__} - Audit ===")
     commit = (f" | Commit: {s['committed_gb']} / {s['commit_limit_gb']} GiB"
               if "committed_gb" in s else "")
     print(
@@ -209,7 +209,7 @@ def cmd_reap(args: argparse.Namespace) -> int:
 
     mode = "APPLY" if args.apply else "DRY-RUN (pass --apply to execute)"
     sm = data["summary"]
-    print(f"=== Codex Memory Guard - Reap [{mode}] ===")
+    print(f"=== {DISPLAY_NAME} - Reap [{mode}] ===")
     print(
         f"Waves inspected: {sm['waves_inspected']} | Reapable: {sm['waves_reapable']} | "
         f"Procs targeted: {sm['processes_targeted']} | Procs stopped: {sm['processes_stopped']}"
@@ -242,7 +242,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _print_json(data)
         return 0
 
-    print("=== Codex Memory Guard - Config Doctor ===")
+    print(f"=== {DISPLAY_NAME} - Config Doctor ===")
     for item in data["mcp_servers"]:
         print(f"  [{item['issue']:<11}] {item['server_name']:<20} -> {item['recommendation']}")
     if data["plugin_warnings"]:
@@ -375,6 +375,9 @@ def cmd_watch(args: argparse.Namespace) -> int:
             _print_json({"enabled": enabled, "mode": "trim" if enabled else "off",
                          "terminates_processes": False, "applies_to": "desktop watcher"})
             return 0
+        if args.state_dir is not None:
+            raise SystemExit("Windows autostart uses the default state directory. Omit --state-dir or run "
+                             "'watch --state-dir DIR desktop' for a manual desktop session.")
         from cmg.activation import configure
         status = configure(args.action)
         status["auto_clean"] = auto_clean_setting(default_watch_dir())
@@ -553,7 +556,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-memory-guard",
-        description="Zero-dependency Codex memory auditor, stale MCP reaper, config optimizer, singleton MCP mux, and watchdog.",
+        description=f"{DISPLAY_NAME} finds duplicate MCP servers and reports Codex RAM usage. Windows Auto Clean is optional.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -630,7 +633,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # watch
     p_watch = sub.add_parser("watch", help="Lightweight background guardian for stale MCP waves & memory alerts")
-    p_watch.add_argument("--state-dir", help="Custom state directory")
+    p_watch.add_argument("--state-dir", help="Custom state directory for manual sessions (not autostart)")
     w_sub = p_watch.add_subparsers(dest="watch_cmd", required=True)
 
     activation = w_sub.add_parser("autostart", help="Manage the Windows desktop launch trigger")

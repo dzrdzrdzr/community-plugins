@@ -857,8 +857,11 @@ class EnvironmentIsolationTests(unittest.TestCase):
             server_dir.mkdir(parents=True)
             observed = base / "observed"
             state = base / "state"
+            # Publish only the completed path. A reader can see an empty
+            # file between open() and write_text() flushing its buffer.
             spec = server("import os,sys,pathlib\np=pathlib.Path(sys.argv[1]);"
-                          "p.write_text(os.getcwd(),encoding='utf8');sys.stdin.read()", observed)
+                          "tmp=p.with_suffix('.tmp');tmp.write_text(os.getcwd(),encoding='utf8');"
+                          "tmp.replace(p);sys.stdin.read()", observed)
             cfg.write_text('[mcp_servers.example]\ncwd="tools"\ncommand=' + json.dumps(spec["command"]) +
                            '\nargs=' + json.dumps(spec["args"]) + '\n')
             original = load_config(cfg)

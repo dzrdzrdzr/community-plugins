@@ -170,7 +170,7 @@ class CodexAuditReport:
             e["virtual_size_mb" if posix else "commit_mb"] = round(e.pop("size_bytes") / 1024 ** 2, 1)
 
         renderers = sorted(
-            [p for p in self.frontend_processes if "--type=renderer" in p.command_line],
+            [p for p in self.frontend_processes if "--type=renderer" in p.command_line.lower()],
             key=lambda p: p.private_ws_bytes,
             reverse=True,
         )
@@ -232,6 +232,17 @@ def is_codex_frontend(proc: ProcessInfo) -> bool:
     lname = proc.name.lower()
     lcmd = proc.command_line.lower()
     lexe = proc.executable_path.lower()
+    if lname == "codex.exe":
+        argv = _argv(proc.command_line)
+        flags = argv[1:]
+        if any(arg.lower().startswith("--type=") for arg in flags):
+            return True
+        if "app-server" in flags:
+            return False
+        # The packaged Electron app and the Rust CLI can share a basename.
+        # Match the package's app directory, not its nested resources.
+        path = (lexe or (argv[0].lower() if argv else "")).replace("\\", "/")
+        return bool(re.search(r"(?:^|/)openai\.codex(?:_[^/]+)?/app/codex\.exe$", path))
     if lname in ("chatgpt.exe", "chatgpt", "codex desktop", "codex.app"):
         if "openai.codex" in lcmd or "openai.codex" in lexe or "codex" in lcmd:
             return True
@@ -239,7 +250,10 @@ def is_codex_frontend(proc: ProcessInfo) -> bool:
 
 
 def is_codex_backend(proc: ProcessInfo) -> bool:
-    return proc.name.lower() in ("codex.exe", "codex")
+    if proc.name.lower() == "codex.exe":
+        args = _argv(proc.command_line)[1:]
+        return "app-server" in args and not is_codex_frontend(proc)
+    return proc.name.lower() == "codex"
 
 
 def is_protected_process(proc: ProcessInfo) -> Tuple[bool, str]:
@@ -378,10 +392,10 @@ def analyze_codex_tree(
     pmap: Dict[int, ProcessInfo] = {p.pid: p for p in all_processes}
     children_map = build_children_map(all_processes)
 
-    # Seed with codex backends and Codex-associated ChatGPT frontends
+    # Standalone CLI processes count toward total memory, but do not own server waves.
     seed_pids: Set[int] = set()
     for p in all_processes:
-        if is_codex_backend(p) or is_codex_frontend(p):
+        if p.name.lower() in ("codex.exe", "codex") or is_codex_frontend(p):
             seed_pids.add(p.pid)
 
     # Walk upward from codex backends to include owning ChatGPT main process if not matched by path
@@ -411,7 +425,7 @@ def analyze_codex_tree(
                 queue.append(child_pid)
 
     tree_procs = [pmap[pid] for pid in tree_pids if pid in pmap]
-    frontend_procs = [p for p in tree_procs if p.name.lower() in ("chatgpt.exe", "chatgpt")]
+    frontend_procs = [p for p in tree_procs if p.name.lower() in ("chatgpt.exe", "chatgpt") or is_codex_frontend(p)]
     app_server_procs = [p for p in tree_procs if is_codex_backend(p)]
     app_server_pids = [p.pid for p in app_server_procs]
 
@@ -433,7 +447,7 @@ def analyze_codex_tree(
             sub_procs = [pmap[i] for i in sub_pids if i in pmap]
             # A nested Codex backend owns its own tools. Including the outer
             # shell here would count or hide its children depending on PID order.
-            if any(is_codex_backend(sp) or is_codex_frontend(sp) for sp in sub_procs):
+            if any(sp.name.lower() in ("codex.exe", "codex") or is_codex_frontend(sp) for sp in sub_procs):
                 continue
 
             # Check if ANY process in the subtree is protected
@@ -509,7 +523,7 @@ def analyze_codex_tree(
         )
 
     for p in frontend_procs:
-        if "--type=renderer" in p.command_line and p.private_ws_mb >= renderer_warn_mb:
+        if "--type=renderer" in p.command_line.lower() and p.private_ws_mb >= renderer_warn_mb:
             report.warnings.append(
                 f"Electron renderer PID {p.pid} is using {p.private_ws_mb} MB {metric} (threshold: {renderer_warn_mb} MB). Restart Codex when idle."
             )

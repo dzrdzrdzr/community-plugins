@@ -43,6 +43,45 @@ def _proc(
 
 
 class TestAnalyzerAndReaper(unittest.TestCase):
+    def test_packaged_codex_name_separates_desktop_renderer_and_server_thresholds(self):
+        exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_1.2.3.0_x64__example\app\Codex.exe"
+        for binary in ("Codex.exe", "ChatGPT.exe"):
+            with self.subTest(binary=binary):
+                path = exe.replace(r"\app\Codex.exe", "\\app\\" + binary)
+                rows = [_proc(11, 1, binary, f'"{path}"', pws_mb=1200),
+                        _proc(12, 11, binary, f'"{path}" --type=renderer', pws_mb=1400),
+                        _proc(13, 11, binary, f'"{path}" --type=utility', pws_mb=900),
+                        _proc(14, 11, "codex.exe", "codex.exe app-server --listen stdio://", pws_mb=810),
+                        _proc(15, 14, "node.exe", "node demo-mcp.js")]
+                config = {"demo": {"command": "node", "args": ["demo-mcp.js"]}}
+                report = analyze_codex_tree(self.sys_info, rows, config)
+                self.assertEqual({p.pid for p in report.frontend_processes}, {11, 12, 13})
+                self.assertEqual(report.to_dict()["frontend"]["renderer_count"], 1)
+                self.assertEqual(report.app_server_pids, [14])
+                self.assertEqual([w.root_pid for w in report.mcp_waves], [15])
+                self.assertEqual(sum("app-server PID" in s for s in report.warnings), 1)
+                self.assertFalse(any("Electron renderer" in s for s in report.warnings))
+                rows[1].private_ws_bytes = 1600 * 1024 ** 2
+                report = analyze_codex_tree(self.sys_info, rows, config)
+                self.assertEqual(sum("Electron renderer PID 12" in s for s in report.warnings), 1)
+
+    def test_cli_and_desktop_children_are_not_app_server_launches(self):
+        shell = _proc(11, 1, "codex.exe", "codex.exe exec status", pws_mb=950)
+        main = _proc(12, 1, "Codex.exe", "")
+        main.executable_path = r"C:\WindowsApps\OpenAI.Codex_42\app\Codex.exe"
+        renderer = _proc(13, 12, "Codex.exe", "Codex.exe --type=renderer")
+        actual = _proc(14, 12, "codex.exe", "codex.exe -c feature=true app-server --listen stdio://")
+        actual.executable_path = r"C:\WindowsApps\OpenAI.Codex_42\app\resources\codex.exe"
+        rows = [shell, main, renderer, actual]
+        rows += [_proc(i + 40, i, "node.exe", "node demo-mcp.js") for i in range(11, 15)]
+        cfg = {"demo": {"command": "node", "args": ["demo-mcp.js"]}}
+        report = analyze_codex_tree(self.sys_info, rows, cfg)
+        self.assertEqual(len(report.tree_processes), len(rows))
+        self.assertEqual({p.pid for p in report.frontend_processes}, {12, 13})
+        self.assertEqual(report.app_server_pids, [14])
+        self.assertEqual([w.root_pid for w in report.mcp_waves], [54])
+        self.assertEqual(plan_and_reap(report, now_ts=self.now).total_processes_targeted, 0)
+
     def test_only_the_configured_launcher_and_argv_can_be_reaped(self):
         config = {"demo": {"command": "node", "args": ["server.js", "--bind", "127.0.0.1"]}}
         command = "node server.js --bind 127.0.0.1"
