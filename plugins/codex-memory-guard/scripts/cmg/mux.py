@@ -575,15 +575,31 @@ class SharedMcpBackend:
                 if owner == client_id:
                     del self._progress[token]
             self._last_activity_ts = time.time()
-            # Initialization belongs to the shared backend, even when the first
-            # client has gone away. The response still serves any waiting clients.
-            # Keep the originating ID of a detached call until its backend reply.
-            # Reusing another chat for a late server request would leak the callback.
+            # Reject unanswered prompts before cancelling the originating calls.
             for callback_id, (cid, original) in list(self._callbacks.items()):
                 if cid == client_id and callback_id in self._callbacks:
                     del self._callbacks[callback_id]
                     self._reject_callback(original, "Client disconnected")
             self._waiting_init_clients = [pair for pair in self._waiting_init_clients if pair[0] != client_id]
+            # Initialization still belongs to the remaining clients. Cancel
+            # ordinary calls by their unique upstream IDs, even if local IDs overlap.
+            for mid, (owner, _, initializing) in list(self._pending.items()):
+                if owner == client_id and not initializing:
+                    if not self._cancel_call(mid, owner, {"jsonrpc": "2.0", "method": "notifications/cancelled"}):
+                        return
+
+    def _cancel_call(self, mid, owner, notice):
+        params = {**notice.get("params", {}), "requestId": mid}
+        if self._write_backend({**notice, "params": params}):
+            # Retain attribution until a late reply arrives. Without one,
+            # the existing session reset policy keeps future prompts private.
+            self._cancelled[mid] = owner
+            self._pending.pop(mid, None)
+            self._progress.pop(mid, None)
+            return True
+        if self._proc is not None:
+            self.shutdown(expected=self._proc)
+        return False
 
     def _write_backend(self, msg: dict) -> bool:
         # The routing lock protects only registration and queue order. The
@@ -839,14 +855,7 @@ class SharedMcpBackend:
             matches = [mid for mid, (cid, oid, init) in self._pending.items()
                        if cid == client.client_id and not init and type(oid) is type(rid) and oid == rid]
             if len(matches) == 1:
-                if self._write_backend({**msg, "params": {**params, "requestId": matches[0]}}):
-                    # A cancelled request need not receive a terminal response.
-                    # Retire its unique upstream ID before a client can reuse its local one.
-                    self._cancelled[matches[0]] = client.client_id
-                    self._pending.pop(matches[0], None)
-                    self._progress.pop(matches[0], None)
-                elif self._proc is not None:
-                    self.shutdown(expected=self._proc)
+                self._cancel_call(matches[0], client.client_id, msg)
             return
 
         # A response is valid once and only from the client that got the request.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.3.11 — 2026-12-30
+
+- Cancel unfinished requests when a client disconnects from an optional shared tool. The remaining chat can receive prompts once the server acknowledges cancellation. Shared initialization and other clients' calls remain active.
+
 ## 2.3.10 — 2026-12-30
 
 - Explain why Auto Clean skipped older tool groups. Status now shows available RAM, the pressure threshold and aggregate counts for the first check each group failed. Selection rules are unchanged.

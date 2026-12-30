@@ -224,8 +224,11 @@ class MuxLifecycleTests(unittest.TestCase):
         b._dispatch_backend_message({"method": "roots/list", "id": 2})
         b._write_backend.reset_mock()
         b.detach_client(1)
-        b._write_backend.assert_called_once()
-        self.assertIn("error", b._write_backend.call_args.args[0])
+        rejected, cancelled = [c.args[0] for c in b._write_backend.call_args_list]
+        self.assertEqual(rejected["id"], 2)
+        self.assertIn("error", rejected)
+        self.assertEqual(cancelled, {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                     "params": {"requestId": 1}})
         b._dispatch_backend_message({"method": "elicitation/create", "id": 3})
         self.two.send_json.assert_not_called()
 
@@ -260,6 +263,41 @@ class MuxLifecycleTests(unittest.TestCase):
         self.assertEqual(count, self.backend._write_backend.call_count)
         self.backend.handle_client_message(self.two, note)
         self.assertEqual(2, self.backend._write_backend.call_args.args[0]["params"]["requestId"])
+
+    def test_disconnect_retires_only_that_clients_calls_until_acknowledged(self):
+        b = self.backend
+        for c in (self.one, self.two, self.one):
+            b.handle_client_message(c, {"method": "tools/call", "id": 5})
+        first, live, last = [row.args[0]["id"] for row in b._write_backend.call_args_list]
+        b._write_backend.reset_mock()
+        b.detach_client(1)
+        b.detach_client(1)
+        self.assertEqual([v.args[0] for v in b._write_backend.call_args_list],
+                         [{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": mid}}
+                          for mid in (first, last)])
+        self.assertEqual(set(b._pending), {live})
+        b._dispatch_backend_message({"id": first, "result": {"late": True}})
+        b._dispatch_backend_message({"id": "private", "method": "elicitation/create"})
+        self.two.send_json.assert_not_called()
+        b._dispatch_backend_message({"id": last, "error": {"code": -32800, "message": "cancelled"}})
+        self.one.send_json.assert_not_called()
+        b._dispatch_backend_message({"id": "current", "method": "elicitation/create"})
+        self.two.send_json.assert_called_once()
+        self.assertEqual(self.two.send_json.call_args.args[0]["method"], "elicitation/create")
+        b._dispatch_backend_message({"id": live, "result": {"ok": True}})
+        self.assertEqual(self.two.send_json.call_args.args[0], {"id": 5, "result": {"ok": True}})
+        self.assertFalse(b._cancelled or b._pending)
+
+    def test_disconnect_does_not_lose_a_cancellation_on_a_blocked_writer(self):
+        b = self.backend
+        b._proc = Mock()
+        proc = b._proc
+        b.handle_client_message(self.one, {"method": "tools/call", "id": 17})
+        b._write_backend.return_value = False
+        b.detach_client(1)
+        proc.stop_tree.assert_called_once()
+        self.two.close.assert_called_once()
+        self.assertFalse(b._pending or b._cancelled)
 
     def test_init_route_survives_starter_disconnect(self):
         b = self.backend

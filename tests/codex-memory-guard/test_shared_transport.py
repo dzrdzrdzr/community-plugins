@@ -422,6 +422,48 @@ class EnvironmentIsolationTests(unittest.TestCase):
                 self.assertFalse(result.applied_fixes)
                 self.assertEqual(cfg.read_bytes(), before)
 
+    def test_disconnect_cancels_real_waiting_call_and_restores_prompt_routing(self):
+        import queue
+        code = (
+            "import sys,json,pathlib\n"
+            "def reply(**d):print(json.dumps(d),flush=True)\n"
+            "waiting=None\n"
+            "for line in sys.stdin:\n"
+            " m=json.loads(line);op=m.get('method')\n"
+            " if op=='tools/call' and m['params']['name']=='wait':\n"
+            "  waiting=m['id'];pathlib.Path(sys.argv[1]).touch()\n"
+            " elif op=='notifications/cancelled' and m['params']['requestId']==waiting:\n"
+            "  reply(id=waiting,error={'code':-32800,'message':'cancelled'})\n"
+            "  waiting=None;reply(method='notifications/tools/list_changed')\n"
+            " elif op=='tools/call':\n"
+            "  current=m['id'];reply(method='elicitation/create',id='upstream')\n"
+            " elif m.get('id')=='upstream':reply(id=current,result=m.get('result',{}))\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ready = Path(td) / "pending"
+            b = mux.SharedMcpBackend("waiting", server(code, ready))
+            first, other = Mock(client_id=1), Mock(client_id=2)
+            inbox = queue.Queue()
+            other.send_json.side_effect = lambda msg: inbox.put(msg) or True
+            try:
+                b.attach_client(first)
+                b.attach_client(other)
+                original = b.status_dict()["pid"]
+                b.handle_client_message(first, {"method": "tools/call", "id": 1, "params": {"name": "wait"}})
+                wait_file(ready)
+                b.detach_client(1)
+                self.assertEqual(inbox.get(timeout=10)["method"], "notifications/tools/list_changed")
+                for rid in (1, 2):
+                    b.handle_client_message(other, {"method": "tools/call", "id": rid, "params": {"name": "ask"}})
+                    prompt = inbox.get(timeout=10)
+                    self.assertEqual(prompt["method"], "elicitation/create")
+                    b.handle_client_message(other, {"id": prompt["id"], "result": {"action": "accept"}})
+                    self.assertEqual(inbox.get(timeout=10), {"id": rid, "result": {"action": "accept"}})
+                self.assertEqual(b.status_dict()["pid"], original)
+                first.send_json.assert_not_called()
+            finally:
+                b.shutdown()
+
     def test_cancellation_preserves_other_live_calls_and_rejects_ambiguous_prompts(self):
         b = mux.SharedMcpBackend("shared", {})
         b.ensure_started = Mock()
